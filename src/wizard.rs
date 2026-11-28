@@ -261,7 +261,7 @@ fn accidental(text: &str) -> (i16, &str) {
 }
 
 fn generate(text: &str, key: usize, style: &Style, bpm: u16, repeats: u8) -> Result<Song, String> {
-    let (_, tonic, major, minor) = KEYS[key];
+    let &(_, tonic, major, minor) = KEYS.get(key).ok_or("Choose a valid tonic.")?;
     let chords: Vec<_> = text
         .split(|c: char| c.is_whitespace() || matches!(c, '|' | ','))
         .filter(|s| !s.is_empty())
@@ -276,12 +276,12 @@ fn generate(text: &str, key: usize, style: &Style, bpm: u16, repeats: u8) -> Res
     }
     let mut song = Song::new();
     song.set_tempo(f64::from(bpm));
-    let first = text.trim_start().trim_start_matches(['b', '#', '♭', '♯']);
-    let is_minor = first
-        .split(|c: char| c.is_whitespace() || matches!(c, '|' | ','))
-        .find(|token| !token.is_empty())
-        .and_then(|token| parse_chord(token, tonic).ok())
-        .is_some_and(|chord| chord.root == tonic && chord.intervals.get(1) == Some(&3));
+    // A minor cadence may open on ii or V. Use the first actual tonic
+    // chord, and keep any borrowed-root accidental parsed from the sequence.
+    let is_minor = chords
+        .iter()
+        .find(|chord| chord.root == tonic)
+        .is_some_and(|chord| chord.intervals.starts_with(&[0, 3, 7]));
     song.set_key(0, (if is_minor { minor } else { major }, is_minor));
     for _ in 0..4 {
         song.add_track();
@@ -462,6 +462,16 @@ pub(super) fn show() -> Option<Song> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn key_signature_uses_tonic_quality_after_the_opening_chord() {
+        let jazz = &STYLES[4];
+        let minor = generate("iim7b5 V7 i7", 2, jazz, 120, 1).unwrap();
+        assert_eq!(minor.key_map(), [(0, (-1, true))]);
+        let borrowed = generate("bvii i", 0, jazz, 120, 1).unwrap();
+        assert_eq!(borrowed.key_map(), [(0, (-3, true))]);
+        assert!(generate("I", KEYS.len(), jazz, 120, 1).is_err());
+    }
+
     #[test]
     fn catalog_and_styles_generate_editable_parts() {
         for &(_, preset) in PRESETS {

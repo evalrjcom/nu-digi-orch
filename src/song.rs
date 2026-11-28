@@ -107,7 +107,8 @@ impl Timeline {
         if offset == 0 {
             return;
         }
-        let mut notes = std::collections::BTreeMap::new();
+        let mut notes: std::collections::BTreeMap<_, VecDeque<u8>> =
+            std::collections::BTreeMap::new();
         let mut events = Vec::new();
         for mut event in self
             .packets
@@ -116,16 +117,15 @@ impl Timeline {
             let [status, key, value] = event.bytes;
             let channel = usize::from(status & 15);
             match status & 0xf0 {
-                0x80 => {
-                    notes.remove(&(event.track, channel, key));
-                }
-                0x90 => {
-                    if value > 0 {
-                        notes.insert((event.track, channel, key), value);
-                    } else {
-                        notes.remove(&(event.track, channel, key));
+                0x80 | 0x90 if status & 0xf0 == 0x80 || value == 0 => {
+                    if let Some(active) = notes.get_mut(&(event.track, channel, key)) {
+                        active.pop_front();
                     }
                 }
+                0x90 => notes
+                    .entry((event.track, channel, key))
+                    .or_default()
+                    .push_back(value),
                 _ => {
                     if status & 0xf0 == 0xb0 && matches!(key, 120 | 123) {
                         notes.retain(|(_, ch, _), _| *ch != channel);
@@ -135,26 +135,37 @@ impl Timeline {
                 }
             }
         }
-        // A note released exactly at the cue is already over. Re-triggering it here
-        // produces a stray attack even though its MIDI note-off follows immediately.
-        for packet in self
+        // Pair releases in FIFO order, just like Track::notes. Cue-time releases
+        // for pre-cue attacks must precede the reconstructed voices.
+        let boundary = self
             .packets
-            .iter()
-            .take_while(|packet| packet.micros == offset)
-        {
+            .partition_point(|packet| packet.micros == offset);
+        let mut at_cue = Vec::new();
+        for mut packet in self.packets.drain(..boundary) {
             let [status, key, velocity] = packet.bytes;
-            if status & 0xf0 == 0x80 || (status & 0xf0 == 0x90 && velocity == 0) {
-                notes.remove(&(packet.track, usize::from(status & 15), key));
+            let released = (status & 0xf0 == 0x80 || (status & 0xf0 == 0x90 && velocity == 0))
+                && notes
+                    .get_mut(&(packet.track, usize::from(status & 15), key))
+                    .and_then(VecDeque::pop_front)
+                    .is_some();
+            packet.micros = 0;
+            if released {
+                events.push(packet);
+            } else {
+                at_cue.push(packet);
             }
         }
-        for ((track, channel, key), velocity) in notes {
-            events.push(Packet {
-                track,
-                micros: 0,
-                bytes: [0x90 | channel as u8, key, velocity],
-                len: 3,
-            });
+        for ((track, channel, key), active) in notes {
+            for velocity in active {
+                events.push(Packet {
+                    track,
+                    micros: 0,
+                    bytes: [0x90 | channel as u8, key, velocity],
+                    len: 3,
+                });
+            }
         }
+        events.append(&mut at_cue);
         for event in &mut self.packets {
             event.micros -= offset;
         }
@@ -1343,6 +1354,28 @@ mod tests {
             .iter()
             .filter(|p| p.micros == 0 && p.bytes[0] == 0x90);
         assert_eq!(attacks.map(|p| p.bytes[2]).collect::<Vec<_>>(), [110]);
+    }
+
+    #[test]
+    fn seek_preserves_later_overlapping_same_pitch_note() {
+        let mut song = Song::new();
+        song.tracks[0].add_note(0, 480, 60, 96);
+        song.tracks[0].add_note(240, 960, 60, 110);
+        for (cue, expected) in [
+            (375_000, vec![[0x90, 60, 96], [0x90, 60, 110]]),
+            (500_000, vec![[0x80, 60, 0], [0x90, 60, 110]]),
+            (625_000, vec![[0x90, 60, 110]]),
+        ] {
+            let mut timeline = song.timeline();
+            timeline.seek(cue);
+            let at_cue: Vec<_> = timeline
+                .packets
+                .iter()
+                .take_while(|p| p.micros == 0)
+                .map(|p| p.bytes)
+                .collect();
+            assert_eq!(at_cue, expected);
+        }
     }
 
     #[test]

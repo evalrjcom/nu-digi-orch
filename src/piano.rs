@@ -732,16 +732,22 @@ fn motif_notes(model: &Model, from: Tick, to: Tick) -> song::Result<Vec<Note>> {
     } else {
         to.max(from).saturating_add(model.step - 1) / model.step * model.step
     };
-    if (end - start)
+    if end
+        .saturating_sub(start)
         .div_ceil(duration)
         .saturating_mul(notes.len() as u64)
         > 4096
     {
         return Err("Select a shorter motif range or copy fewer notes.".into());
     }
+    // Visit attacks chronologically so each pitch needs just its last release tick.
+    let mut notes: Vec<_> = notes.iter().collect();
+    notes.sort_by_key(|note| note.start);
+    let mut occupied_until = [0; 128];
     let mut fitted = Vec::new();
-    for base in (start..end).step_by(duration as usize) {
-        for note in notes {
+    for repeat in 0..end.saturating_sub(start).div_ceil(duration) {
+        let base = start + repeat * duration;
+        for note in &notes {
             let tick = base.saturating_add(note.start - first);
             if tick >= end {
                 continue;
@@ -756,13 +762,10 @@ fn motif_notes(model: &Model, from: Tick, to: Tick) -> song::Result<Vec<Note>> {
                 .min(boundary);
             let key = (0_u8..=127)
                 .filter(|&key| chord.contains(key))
-                .filter(|key| {
-                    fitted
-                        .iter()
-                        .all(|n: &Note| n.key != *key || n.end <= tick || n.start >= finish)
-                })
+                .filter(|&key| occupied_until[usize::from(key)] <= tick)
                 .min_by_key(|key| key.abs_diff(note.key));
             if let Some(key) = key {
+                occupied_until[usize::from(key)] = finish;
                 fitted.push(new_note(tick, finish, key, note.velocity, channel));
             }
         }
