@@ -153,6 +153,11 @@ fn render_end(release: u64, rate: u32, looping: bool, wet: bool) -> u64 {
     })
 }
 
+fn is_track_local(status: u8, controller: u8) -> bool {
+    matches!(status & 0xf0, 0x80 | 0x90 | 0xc0)
+        || (status & 0xf0 == 0xb0 && matches!(controller, 0 | 7 | 10 | 11 | 32 | 64))
+}
+
 impl Renderer {
     fn new(
         font: &Arc<SoundFont>,
@@ -205,8 +210,7 @@ impl Renderer {
         let target = stems.binary_search_by_key(&p.track, |stem| stem.track).ok();
         // Notes and mixer parameters on an instrument track belong to its stem.
         // Controller-only tracks still provide shared channel settings for imported MIDI.
-        let local = matches!(kind, 0x80 | 0x90 | 0xc0)
-            || (kind == 0xb0 && matches!(a, 0 | 7 | 10 | 11 | 32 | 64));
+        let local = is_track_local(p.bytes[0], p.bytes[1]);
         if let Some(index) = target.filter(|_| local) {
             stems[index]
                 .synth
@@ -560,11 +564,97 @@ pub fn export_wav(
     timeline: Timeline,
     levels: Arc<crate::effects::Levels>,
 ) -> Result<()> {
+    let renderer = Renderer::new(font, timeline, 44_100, false, levels)?;
+    let frames = renderer.end_frame;
+    write_wav(path, renderer, frames)
+}
+
+pub fn export_stems(
+    directory: &Path,
+    font: &Arc<SoundFont>,
+    timeline: Timeline,
+    names: &[String],
+) -> Result<(std::path::PathBuf, usize)> {
     let rate = 44_100;
-    let mut renderer = Renderer::new(font, timeline, rate, false, levels)?;
-    if renderer.end_frame > u64::from((u32::MAX - 64) / 4) {
+    let mut midi = std::collections::BTreeSet::new();
+    for packet in &timeline.packets {
+        if packet.bytes[0] & 0xf0 == 0x90 && packet.bytes[2] > 0 {
+            midi.insert(packet.track);
+        }
+    }
+    let tracks = midi;
+    if tracks.is_empty() {
+        return Err("There are no audible MIDI notes to export.".into());
+    }
+    let common_frames = render_end(
+        frames(timeline.duration, rate).max(1),
+        rate,
+        false,
+        tracks
+            .iter()
+            .any(|&track| timeline.buses[track].effects() != [0; 3]),
+    );
+
+    // A fresh directory avoids overwrites, and TempDir cleans up failed batches.
+    let output = tempfile::Builder::new()
+        .prefix("Stems-")
+        .tempdir_in(directory)?;
+    for &track in &tracks {
+        let isolated = Timeline {
+            instrument_tracks: vec![track],
+            buses: timeline.buses.clone(),
+            // Follow the mix renderer's routing. Controller-only tracks can set
+            // programs and controllers globally, while notes never cross stems.
+            packets: {
+                timeline
+                    .packets
+                    .iter()
+                    .filter(|packet| {
+                        let [status, controller, _] = packet.bytes;
+                        packet.track == track
+                            || (!matches!(status & 0xf0, 0x80 | 0x90)
+                                && (timeline
+                                    .instrument_tracks
+                                    .binary_search(&packet.track)
+                                    .is_err()
+                                    || !is_track_local(status, controller)))
+                    })
+                    .copied()
+                    .collect()
+            },
+            duration: timeline.duration,
+        };
+        let name = names.get(track).map_or("Track", String::as_str);
+        let safe: String = name
+            .chars()
+            .take(64)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let safe = safe.trim_matches('_');
+        let path = output.path().join(format!(
+            "{:02}-{}.wav",
+            track + 1,
+            if safe.is_empty() { "Track" } else { safe }
+        ));
+        // Individual tracks keep their insert processing. Master FX and gain
+        // stay out of the files so the receiving mix applies them only once.
+        let renderer = Renderer::new(font, isolated, rate, false, Arc::default())?;
+        write_wav(&path, renderer, common_frames)?;
+    }
+    Ok((output.keep(), tracks.len()))
+}
+
+fn write_wav(path: &Path, mut renderer: Renderer, total_frames: u64) -> Result<()> {
+    if total_frames > u64::from((u32::MAX - 64) / 4) {
         return Err("The arrangement is too long for a stereo 16-bit WAV file.".into());
     }
+    let rate = renderer.rate;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -581,8 +671,10 @@ pub fn export_wav(
     )?;
     let mut left = [0.0; 512];
     let mut right = [0.0; 512];
-    while renderer.frame < renderer.end_frame {
-        let count = (renderer.end_frame - renderer.frame).min(left.len() as u64) as usize;
+    let mut remaining = total_frames;
+    while remaining > 0 {
+        let count = remaining.min(left.len() as u64) as usize;
+        remaining -= count as u64;
         renderer.render(&mut left[..count], &mut right[..count]);
         for (&l, &r) in left[..count].iter().zip(&right) {
             output.write_sample((l.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16)?;
@@ -598,6 +690,32 @@ pub fn export_wav(
 mod mix_tests {
     use super::*;
     use crate::{effects::Levels, song::Song};
+
+    #[test]
+    #[ignore = "requires an SF2 path in NU_DIGI_ORCH_SF2"]
+    fn soundfont_track_exports_have_equal_length_and_independent_attacks() {
+        let font = load_font(Path::new(&std::env::var("NU_DIGI_ORCH_SF2").unwrap())).unwrap();
+        let mut song = Song::new();
+        song.add_track();
+        song.tracks[0].add_note(0, 240, 60, 100);
+        song.tracks[1].add_note(480, 960, 67, 100);
+        let root = tempfile::tempdir().unwrap();
+        let (folder, count) = export_stems(root.path(), &font, song.timeline(), &[]).unwrap();
+        assert_eq!(count, 2);
+        let read = |file: &str| {
+            hound::WavReader::open(folder.join(file))
+                .unwrap()
+                .samples::<i16>()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let first = read("01-Track.wav");
+        let second = read("02-Track.wav");
+        assert_eq!(first.len(), second.len());
+        assert!(first[..44_100].iter().any(|&sample| sample != 0));
+        assert!(second[..44_100].iter().all(|&sample| sample == 0));
+        assert!(second[44_100..].iter().any(|&sample| sample != 0));
+    }
 
     #[test]
     fn tail_matches_playback_and_export() {

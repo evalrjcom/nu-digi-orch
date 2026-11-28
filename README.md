@@ -51,6 +51,10 @@ Choose **File → New from progression**. Pick a preset or enter your own sequen
 
 Choose a style and set BPM and repeats. The wizard creates editable MIDI tracks for drums, bass, pad, arpeggio, and rhythm keys. Style changes the groove, rhythm, and General MIDI patches. Save the result as MIDI.
 
+## Export track stems
+
+Choose **File → Export track stems** and select an output folder. The app renders one stereo WAV per audible MIDI track using the loaded SoundFont. Each numbered file starts at song zero and has the same sample count. Track effects, EQ, volume and pan are included. Master processing remains in the stereo mixdown. Each export creates its own subfolder.
+
 ## Track mixer
 
 Choose **Track mixer** in the view selector. Each strip shows the track name, MIDI channel and program. Drag the vertical volume fader or horizontal pan slider, and click Mute or Solo while playing. Scroll over the mixer to reach additional tracks. Volume and pan use standard MIDI values from 0 to 127, with pan centered at 64. SoundFont instrument tracks have independent volume, pan, bank, and program even when their MIDI channels match. External MIDI devices share these settings per channel.

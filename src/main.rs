@@ -65,6 +65,7 @@ enum Action {
     Save,
     SaveAs,
     Export,
+    ExportStems,
     Quit,
     Undo,
     Redo,
@@ -435,6 +436,7 @@ impl Ui {
             ("File/Save MIDI", Some('s'), Action::Save),
             ("File/Save MIDI As…", None, Action::SaveAs),
             ("File/Export WAV…", None, Action::Export),
+            ("File/Export track stems…", None, Action::ExportStems),
             ("File/Open Demo", None, Action::Demo),
             ("File/Quit", Some('q'), Action::Quit),
             ("Edit/Undo", Some('z'), Action::Undo),
@@ -1892,6 +1894,44 @@ fn apply(
                 model.imported_riff = false;
                 model.dirty = false;
                 ui.status.set_label("MIDI saved.");
+            }
+        }
+        Action::ExportStems => {
+            if model.export_in_progress {
+                return Err("A WAV export is already running.".into());
+            }
+            if let Some(directory) = choose(
+                dialog::NativeFileChooserType::BrowseDir,
+                "Choose a folder for WAV stems",
+                "",
+            ) {
+                let font = model
+                    .font
+                    .clone()
+                    .ok_or("Load an SF2 SoundFont to export stems.")?;
+                let mut timeline = model.song.timeline();
+                timeline.buses = timeline
+                    .buses
+                    .iter()
+                    .map(|bus| Arc::new(bus.snapshot()))
+                    .collect();
+                let names: Vec<_> = model.song.tracks.iter().map(song::Track::name).collect();
+                let background = background.clone();
+                std::thread::Builder::new()
+                    .name("stem-export".into())
+                    .spawn(move || {
+                        let status = match audio::export_stems(&directory, &font, timeline, &names)
+                        {
+                            Ok((folder, count)) => {
+                                format!("Exported {count} stems to {}", folder.display())
+                            }
+                            Err(error) => format!("Could not export stems: {error}"),
+                        };
+                        let _ = background.send(status);
+                        app::awake();
+                    })?;
+                model.export_in_progress = true;
+                ui.status.set_label("Rendering track stems…");
             }
         }
         Action::Export => {
