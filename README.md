@@ -4,6 +4,8 @@ Nu Digi Orch is a lightweight desktop MIDI composer and audio arranger in Rust a
 
 [Download a build from GitHub Actions](https://github.com/evalrjcom/nu-digi-orch/actions/workflows/build.yml).
 
+Nu Digi Orch is the composer edition of [nu-digi-core](https://github.com/evalrjcom/nu-digi-core), the engine it shares with [Nu-Digi-Studio](https://github.com/evalrjcom/nu-digi-studio). Both read and write the same `.nds`, `.mid` and `.orc` files. Microphone and audio-interface recording, punch in/out, input latency calibration and VST rendering are only in Nu-Digi-Studio. Orch records MIDI and imports WAV clips.
+
 ## Track view and playhead
 
 The composer opens in split view. The upper table combines track names, channel, program, bank, volume, pan, mute, and solo with the arrangement lanes. Click a row to edit that track in the piano roll below. Double-click a name or numeric cell to edit it, or click M or S to toggle mute or solo. Scroll over the table to reach additional tracks.
@@ -105,6 +107,14 @@ cargo test --locked
 cargo run --release --locked
 ```
 
+This repository contains only the app entry point (`src/main.rs`). The engine and UI come from `nu-digi-core`, pinned by `rev` in `Cargo.toml`. To build against a local checkout of the core placed next to this one, without editing `Cargo.toml`:
+
+```sh
+cargo run --config 'patch."https://github.com/evalrjcom/nu-digi-core".nu-digi-core.path="../nu-digi-core"'
+```
+
+Report engine bugs and send engine changes to nu-digi-core. Both apps pick them up when their `rev` is bumped.
+
 The CLI can generate the demo MIDI and render a file without opening a window:
 
 ```sh
@@ -136,29 +146,6 @@ In **Track Mixer**, drag the Reverb, Chorus, or Delay slider on an individual tr
 ## Recording and metronome
 
 Select a track and press **Ctrl+R** or choose **Track → Record into selected track** to overdub from the playhead. The red Record button starts a separate take from the beginning. Select a MIDI input for hardware capture, or leave the selector on **No MIDI controller** to open and record the virtual piano. Press **Stop** to keep the take. **Escape** also stops a take from the virtual piano window.
-
-### Microphone and audio-interface recording
-
-Choose a capture source in the **Audio input…** selector beside the menu bar. Each device is listed once per stereo pair and once per channel, for example *Inputs 1–2* or *Input 3* on a multichannel interface. Press Record to capture a 32-bit float WAV take at the device's native rate. During the take the status line shows the input peak in dBFS and **CLIP** when the signal reaches full scale.
-
-With a MIDI input also selected, MIDI and audio record together. With only an audio input selected, the virtual piano stays closed. **Record into selected track** adds the clip to the selected audio track. Otherwise the take goes to a new **Audio take N** track. Count-in and metronome work as for MIDI. The count-in is trimmed from the clip without modifying the file, so it can be recovered by lowering the clip's first frame under **Track → Audio**.
-
-Takes are saved in a *‹project name› Audio* folder beside a saved project, or in *Nu Digi Orch Recordings* in your home folder before the first save. Existing files are never overwritten. Use **Playback → Audio input latency…** to shift new takes earlier by the interface's round-trip latency in milliseconds. The capture thread never waits on the disk. If the disk falls behind, the status line reports the number of dropped frames. A take stops growing at 32 million frames, which is about 11 minutes at 48 kHz.
-
-The thin bar under the audio input selector is a live input meter. It runs whenever an input is selected, including before recording and during the count-in, so levels can be set before the take starts. It turns yellow above −6 dBFS and red at full scale.
-
-**Playback → Audio input latency…** is remembered for each input device. Devices are identified by name and by their position among devices with the same name, so two identical interfaces keep separate values. **Playback → Measure audio input latency** plays a short click on the selected output and listens for it on the selected input. Connect the output to the input, or hold the microphone near a speaker. The measured round trip is saved as that device's latency. Settings are stored in `settings.txt` in the per-user configuration folder, which is written atomically.
-
-**File → Clean Up Unused Recordings…** lists *Audio take* WAVs in the project's recordings folder that no clip uses, including clips in undo and redo history. Files are deleted only after you confirm. Links are never followed. WAVs recorded as 32-bit float keep values above full scale when reopened, up to ±16. The master output still limits playback.
-
-### Punch in and out
-
-Place the playhead and choose **Track → Punch → Set Punch In at Playhead**, then **Set Punch Out at Playhead**. If you set only one edge, the range defaults to one bar. The range is shown in red on the ruler. **Record into selected track** then starts from the playhead, so you can begin before the range to play along, but only material inside the range replaces the track:
-
-- **MIDI.** Notes that start inside the range are kept. A note still held at punch-out is released there. Old notes that start inside the range are removed, and old notes held into the range are shortened. This happens only if the take has notes, so an empty pass changes nothing.
-- **Audio.** The new clip is trimmed to the range. Existing clips on the track are split around it. Each edge gets a 10 ms crossfade, so the joins do not click. The recorded file stays whole, so you can widen a trim later.
-
-Recording does not stop at punch-out. The whole punch is one undo step. **Clear Punch Range** returns to normal overdubbing.
 
 Toggle **Metronome** before or during playback or recording. Use the pattern selector to choose **Click**, **Rock**, **Four-on-floor**, **Hip-hop**, or **Shuffle**. The patterns follow the song tempo and repeat every four beats. On an empty project, enable Metronome and press Play to audition four bars, or enable Loop to keep them repeating. The click uses the selected playback output and stays out of MIDI saves and WAV exports. With the metronome enabled, recording provides up to one hour of click past the starting position.
 
@@ -209,45 +196,6 @@ Choose a tonic and one of ten styles, from Pop and Rock to Jazz swing, Reggae an
 Choose **File → New Song from Genre Template…** for the genre builder. Select a genre and progression, then set the key, BPM, and repeats. Genre settings shape the drum pattern, instruments, groove, and meter.
 
 Roman numerals are relative to the selected key. Try `I V vi IV`, `V7/V V7 I`, or use spelled chords such as `Dm7 G7 Cmaj7:8`. A suffix such as `:8` sets the duration in quarter-note beats. A slash note such as `C/E` sets the bass note. For a voicing outside the built-in chord symbols, specify increasing semitone offsets from the root, for example `C[0+2+7+13]`. Use a GM SoundFont or MIDI output to hear the generated song.
-
-### Offline VST2 and VST3 export
-
-Nu Digi Orch can render through one installed VST effect or instrument in a separate
-Python host process. This does not require Python for regular playback
-or exports. Use Python 3.12 x64 with a DawDreamer 0.9.0 wheel and NumPy. For
-example, create a virtual environment and install the host dependencies:
-
-```
-python -m venv .vst-host
-python -m pip --python .vst-host install dawdreamer==0.9.0 numpy
-```
-
-Set `NU_DIGI_ORCH_VST_PYTHON` to the absolute path to
-`.vst-host/Scripts/python.exe` on Windows or `.vst-host/bin/python` on Linux
-before launching Nu Digi Orch. The host and plug-in must be built for the same OS and
-architecture. Use a VST2 DLL on Windows or shared object on Linux, or select a
-VST3 bundle. The installed DawDreamer build must support the selected format.
-
-- **File → Export through VST → Effect** applies a stereo insert to the full
-  exported mix. It uses a SoundFont for existing MIDI tracks, as regular WAV
-  export does.
-- **File → Export through VST → Instrument** renders the audible project MIDI
-  through one instrument and adds two seconds for release. Import the rendered
-  WAV into the project to use it as a track. This export uses the instrument's
-  default configuration.
-- Each export writes a 44.1 kHz stereo, 16-bit WAV. Offline export has a
-  ten-minute length limit. The app also exposes
-  `--vst-effect INPUT.wav PLUGIN OUTPUT.wav` and
-  `--vst-instrument INPUT.mid PLUGIN OUTPUT.wav` for command-line use. The effect
-  CLI expects 44.1 kHz stereo PCM16 input.
-
-Select a MIDI track and use **Track → Bounce MIDI through VST Instrument** to
-render just that track. Choose the installed instrument and the WAV destination.
-The bounce keeps the original song timing and adds a new audio track from the
-start of the project. The app mutes the source MIDI track after a successful
-render. Use Undo to remove the audio track and restore the MIDI track's original
-mute/solo settings. Keep the rendered WAV alongside the project. The plug-in is
-used during offline rendering; MIDI edits require a new bounce.
 
 ### WAV stem export
 
