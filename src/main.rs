@@ -1,17 +1,27 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod accompaniment;
 mod audio;
+mod audio_input;
 mod bus;
 mod effects;
 mod gm;
 mod harmony;
 mod keyboard;
 mod mixer;
+mod orc;
+mod orc_export;
 mod piano;
+mod project;
+mod punch;
 mod recording;
 mod rhythm;
+mod settings;
 mod song;
+mod song_builder;
 mod track_view;
+mod vst;
+mod wave;
 mod wizard;
 
 use fltk::{
@@ -44,8 +54,6 @@ const SCROLL: i32 = 16;
 const ROWS: i32 = 24;
 const BEATS: u64 = 16;
 const BG: Color = Color::from_rgb(20, 25, 36);
-const RIFF_IMPORT_STATUS: &str =
-    "Imported MIDI arrangement only. Embedded audio and Voyetra project settings are excluded.";
 const PANEL: Color = Color::from_rgb(27, 34, 49);
 const TEXT: Color = Color::from_rgb(224, 232, 243);
 const SUBTLE: Color = Color::from_rgb(156, 174, 198);
@@ -58,14 +66,69 @@ struct GridPoint {
 }
 #[derive(Clone, Copy)]
 enum Action {
-    New,
+    Rewind,
+    InputLatency,
+    PunchIn,
+    PunchOut,
+    PunchClear,
+    MeasureLatency,
+    AudioInputChanged,
+    MidiInputChanged,
+    Devices,
+    CleanRecordings,
+    ExportStems,
+    ExportVstEffect,
+    ExportVstInstrument,
+    BounceVstTrack,
     NewFromProgression,
+    NewFromGenre,
+    LinkAccompaniment,
+    ShapeAccompaniment(usize),
+    FollowAccompaniment,
+    PreviewAccompaniment,
+    ConvertAccompaniment,
+
+    EditNoteAt(GridPoint),
+    RollTool(piano::Tool),
+    PatternGrid(bool),
+    PatternSpread(bool),
+    CommitPattern,
+    CancelPattern,
+    ChooseLane(piano::Lane),
+    PaintLane(usize, piano::Lane, (Tick, u8), (Tick, u8)),
+    RollGesture(piano::Gesture, GridPoint, i32),
+    EraseNote(GridPoint),
+    SelectAllNotes,
+    CutNotes,
+    CopyNotes,
+    PasteNotes,
+    DuplicateNotes,
+    GroupVelocity,
+    SavePattern,
+    InsertPattern,
+    ProgramDrums,
+
+    GenerateHarmony(u8),
+    ToggleGhosts,
+    New,
     Demo,
     Open,
     Save,
     SaveAs,
+    SaveWithMedia,
     Export,
-    ExportStems,
+    ExportMidi,
+    ExportOrc,
+    ImportMidi,
+    ImportWave,
+    ImportOrcPool,
+    RepeatWave,
+    MoveWave(usize, usize, Option<Tick>),
+    EditWave,
+    WaveEnvelope,
+    SplitWave,
+    WaveSnap(track_view::Snap),
+    DeleteWave(usize, usize),
     Quit,
     Undo,
     Redo,
@@ -113,44 +176,41 @@ enum Action {
     ApplyNote,
     DeleteNote,
     SnapNote,
-    RollTool(piano::Tool),
-    PatternGrid(bool),
-    PatternSpread(bool),
-    CommitPattern,
-    CancelPattern,
-    ChooseLane(piano::Lane),
-    PaintLane(usize, piano::Lane, (Tick, u8), (Tick, u8)),
-    RollGesture(piano::Gesture, GridPoint, i32),
-    EraseNote(GridPoint),
-    SelectNotes,
-    CutNotes,
-    CopyNotes,
-    PasteNotes,
-    DuplicateNotes,
+}
+
+struct Pattern {
+    ppq: u16,
+    notes: Vec<Note>,
 }
 
 struct Model {
+    /// Piano-roll selection on the current track (copied notes, refreshed against `notes`).
+    note_clipboard: Vec<Note>,
+    roll_tool: piano::Tool,
+    /// Uncommitted chord-tool or motif notes shown in the roll.
+    pattern_preview: Vec<Note>,
+    /// Track shown at the last refresh; any track switch drops the selection and preview.
+    shown_track: usize,
+    pattern_triplet: bool,
+    pattern_spread: bool,
+    edit_lane: piano::Lane,
+    patterns: std::collections::BTreeMap<String, Pattern>,
+
+    ghost_notes: bool,
+    wave_snap: track_view::Snap,
     effects: Arc<effects::Levels>,
     song: Song,
     track: usize,
     notes: Vec<Note>,
     selected: Vec<Note>,
-    note_clipboard: Vec<Note>,
-    roll_tool: piano::Tool,
-    pattern: Vec<Note>,
-    pattern_triplet: bool,
-    pattern_spread: bool,
-    edit_lane: piano::Lane,
-    edit_revision: u64,
-    cached_revision: Option<u64>,
-    cached_roll: Option<(u64, usize)>,
     undo: Vec<Song>,
     redo: Vec<Song>,
     path: Option<PathBuf>,
-    imported_riff: bool,
     dirty: bool,
     font: Option<Arc<rustysynth::SoundFont>>,
     outputs: Vec<audio::Output>,
+    /// The open MIDI output (port name, connection), shared by playback and the piano.
+    midi_out: Option<(String, audio::SharedMidiOut)>,
     sound_devices: Vec<audio::SoundDevice>,
     playback: Option<audio::Playback>,
     recording: Option<recording::Recording>,
@@ -158,11 +218,30 @@ struct Model {
     record_target: Option<usize>,
     record_offset: u64,
     record_lead: u64,
+    record_audio_target: Option<usize>,
+    audio_recorder: Option<audio_input::AudioRecorder>,
+    /// Punch range in ticks; recording into a track replaces only this stretch.
+    punch: Option<(Tick, Tick)>,
+    /// The punch range of the running take, in song micros.
+    record_punch: Option<std::ops::Range<u64>>,
+    audio_inputs: Vec<AudioChoice>,
+    input_meter: Option<audio_input::InputMeter>,
+    settings: settings::Settings,
+    input_latency_ms: u32,
     count_beats: u8,
     count_sound: rhythm::Pattern,
     click: Option<rhythm::Pattern>,
     export_in_progress: bool,
+    vst_bounce_in_progress: bool,
     inputs: Vec<recording::InputPort>,
+    midi_monitor: Option<recording::Recording>,
+    /// Name of the open controller, used to notice when it is unplugged.
+    midi_input_name: Option<String>,
+    /// An unplugged (or not yet plugged in) controller to reopen when it returns.
+    midi_lost: Option<String>,
+    midi_checked: std::time::Instant,
+    /// Controller messages dropped by a full queue, reported once.
+    input_dropped: usize,
     view_beat: Tick,
     track_scroll: usize,
     last_beat: Tick,
@@ -189,6 +268,16 @@ impl Model {
     fn new() -> Self {
         let song = Song::new();
         Self {
+            note_clipboard: Vec::new(),
+            roll_tool: piano::Tool::default(),
+            pattern_preview: Vec::new(),
+            shown_track: 0,
+            pattern_triplet: false,
+            pattern_spread: false,
+            edit_lane: piano::Lane::default(),
+            patterns: Default::default(),
+            ghost_notes: false,
+            wave_snap: track_view::Snap::Beat,
             step: u64::from(song.ppq) / 4,
             effects: Arc::default(),
             tick_at_time: Box::new(song.tempo_clock()),
@@ -206,22 +295,13 @@ impl Model {
             track: 0,
             notes: vec![],
             selected: Vec::new(),
-            note_clipboard: Vec::new(),
-            roll_tool: piano::Tool::default(),
-            pattern: Vec::new(),
-            pattern_triplet: false,
-            pattern_spread: false,
-            edit_lane: piano::Lane::default(),
-            edit_revision: 0,
-            cached_revision: None,
-            cached_roll: None,
             undo: vec![],
             redo: vec![],
             path: None,
-            imported_riff: false,
             dirty: false,
             font: None,
             outputs: vec![],
+            midi_out: None,
             sound_devices: Vec::new(),
             playback: None,
             recording: None,
@@ -229,11 +309,25 @@ impl Model {
             record_target: None,
             record_offset: 0,
             record_lead: 0,
+            record_audio_target: None,
+            audio_recorder: None,
+            punch: None,
+            record_punch: None,
+            audio_inputs: Vec::new(),
+            input_meter: None,
+            settings: settings::Settings::load(),
+            input_latency_ms: 0,
             count_beats: 0,
             count_sound: rhythm::Pattern::Click,
             click: None,
             export_in_progress: false,
+            vst_bounce_in_progress: false,
             inputs: Vec::new(),
+            midi_monitor: None,
+            midi_input_name: None,
+            midi_lost: None,
+            midi_checked: std::time::Instant::now(),
+            input_dropped: 0,
             view_beat: 0,
             track_scroll: 0,
             last_beat: 0,
@@ -248,26 +342,14 @@ impl Model {
         self.playback = None;
         self.save_undo();
     }
-    fn invalidate_music(&mut self) {
-        self.edit_revision = self.edit_revision.wrapping_add(1);
-        self.pattern.clear();
-    }
-    fn cache_music(&mut self) {
-        if self.cached_revision != Some(self.edit_revision) {
-            self.lanes = self.song.tracks.iter().map(|track| track.notes()).collect();
-            self.chords = harmony::progression(&self.song, &self.lanes);
-            self.keys = self.song.key_map();
-            self.last_beat = self.song.end_tick().div_ceil(u64::from(self.song.ppq));
-            self.cached_revision = Some(self.edit_revision);
-        }
-    }
     fn save_undo(&mut self) {
-        self.invalidate_music();
         if self.undo.len() == 32 {
             self.undo.remove(0);
         }
         self.undo.push(self.song.clone());
         self.redo.clear();
+        // Any edit can change the detected chords a preview was fitted to.
+        self.pattern_preview.clear();
         self.dirty = true;
     }
     fn history(&mut self, redo: bool) {
@@ -281,7 +363,7 @@ impl Model {
             into.push(std::mem::replace(&mut self.song, song));
             self.track = self.track.min(self.song.tracks.len() - 1);
             self.selected.clear();
-            self.invalidate_music();
+            self.pattern_preview.clear();
             self.dirty = true;
         }
     }
@@ -291,12 +373,11 @@ impl Model {
         self.jump_cue = None;
         self.playhead = 0;
         self.song = song;
-        self.invalidate_music();
         self.path = path;
-        self.imported_riff = false;
         self.dirty = dirty;
         self.track = 0;
         self.selected.clear();
+        self.pattern_preview.clear();
         self.undo.clear();
         self.redo.clear();
         self.view_beat = 0;
@@ -306,15 +387,66 @@ impl Model {
         self.high_key = 83;
         self.fit_pitch();
     }
-    fn open(&mut self, path: PathBuf) -> song::Result<bool> {
-        let (song, riff) = Song::import(&path)?;
+    fn open(&mut self, path: PathBuf) -> song::Result<String> {
+        let (song, status) = if project::is_project(&path) {
+            let key = format!(
+                "trusted-project.{}",
+                path.canonicalize()
+                    .unwrap_or_else(|_| path.clone())
+                    .display()
+            );
+            // Trust is bound to the exact set of outside files, not just the path: a
+            // different project saved over a trusted one is asked about again.
+            let mut remember = None;
+            let song = project::open_with(&path, &mut |media| {
+                let fingerprint = project::fingerprint(media);
+                if self.settings.get(&key) == Some(fingerprint.as_str()) {
+                    return true;
+                }
+                let shown = media
+                    .iter()
+                    .take(5)
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let more = media.len().saturating_sub(5);
+                let more = if more > 0 {
+                    format!("\n…and {more} more")
+                } else {
+                    String::new()
+                };
+                let approved = dialog::choice2_default(
+                    &format!(
+                        "This project uses {} audio file(s) outside its folder:\n{shown}{more}\n\nLoad audio from outside the project folder?",
+                        media.len()
+                    ),
+                    "Cancel",
+                    "Load",
+                    "",
+                ) == Some(1);
+                if approved {
+                    remember = Some(fingerprint);
+                }
+                approved
+            })?;
+            if let Some(fingerprint) = remember {
+                // Remember the answer so the user's own projects are not questioned again.
+                let _ = self.settings.set(&key, &fingerprint);
+            }
+            (song, "Project opened.".into())
+        } else {
+            Song::open_arrangement(&path)?
+        };
         self.replace(song, Some(path), false);
-        self.imported_riff = riff;
-        Ok(riff)
+        Ok(status)
+    }
+    /// Recompute detected chords and key signatures used by the rulers and chord tools.
+    fn cache_music(&mut self) {
+        self.chords = harmony::progression(&self.song);
+        self.keys = self.song.key_map();
     }
     fn fit_pitch(&mut self) {
-        self.cache_music();
-        let notes = &self.lanes[self.track];
+        let notes = self.song.tracks[self.track].notes();
         if let (Some(lowest), Some(highest)) = (
             notes.iter().map(|note| note.key).min(),
             notes.iter().map(|note| note.key).max(),
@@ -367,6 +499,7 @@ fn menu_item(
 }
 
 struct Ui {
+    devices: Window,
     effects: Window,
     win: Window,
     arrangement: Frame,
@@ -378,11 +511,15 @@ struct Ui {
     remove_track: Button,
     keyboard: keyboard::Keyboard,
     last_stop: Option<std::time::Instant>,
+    /// Last piano-routing error shown by `sync`; avoids re-posting it on every action.
+    piano_error: Option<String>,
     presets: Vec<(i32, i32)>,
     bpm: Input,
     output: Choice,
     audio_device: Choice,
     midi_input: Choice,
+    audio_input: Choice,
+    input_level: fltk::misc::Progress,
     font: Frame,
     looping: fltk::button::ToggleButton,
     metronome: fltk::button::ToggleButton,
@@ -398,10 +535,10 @@ struct Ui {
     grid: Frame,
     toggle_editor: Choice,
     piano_tools: Vec<fltk::widget::Widget>,
-    commit_pattern: Button,
     navigation_tools: Vec<fltk::widget::Widget>,
 
     status: Frame,
+    commit_pattern: Button,
     clock: Frame,
     chord: Frame,
     key_signature: Frame,
@@ -423,20 +560,45 @@ impl Ui {
         win.set_color(BG);
         win.size_range(1160, 690, 0, 0);
 
-        let mut menu = MenuBar::new(0, 0, 785, 36, None);
+        let mut menu = MenuBar::new(0, 0, WIDTH, 36, None);
         menu.set_color(PANEL);
         for (path, key, action) in [
             ("File/New", Some('n'), Action::New),
             (
-                "File/New from progression…",
+                "File/New Song from Progression…",
                 None,
                 Action::NewFromProgression,
             ),
-            ("File/Open MIDI…", Some('o'), Action::Open),
-            ("File/Save MIDI", Some('s'), Action::Save),
-            ("File/Save MIDI As…", None, Action::SaveAs),
+            (
+                "File/New Song from Genre Template…",
+                None,
+                Action::NewFromGenre,
+            ),
+            ("File/Open…", Some('o'), Action::Open),
+            ("File/Save Project", Some('s'), Action::Save),
+            ("File/Save Project As…", None, Action::SaveAs),
+            ("File/Save Project with Media…", None, Action::SaveWithMedia),
+            ("File/Import MIDI into Tracks…", None, Action::ImportMidi),
+            ("File/Import WAV…", None, Action::ImportWave),
+            ("File/Add Audio from ORC…", None, Action::ImportOrcPool),
+            ("File/Export MIDI…", None, Action::ExportMidi),
+            (
+                "File/Export ORC (Digital Orchestrator)…",
+                None,
+                Action::ExportOrc,
+            ),
+            (
+                "File/Export through VST/Effect…",
+                None,
+                Action::ExportVstEffect,
+            ),
+            (
+                "File/Export through VST/Instrument…",
+                None,
+                Action::ExportVstInstrument,
+            ),
             ("File/Export WAV…", None, Action::Export),
-            ("File/Export track stems…", None, Action::ExportStems),
+            ("File/Export WAV Stems…", None, Action::ExportStems),
             ("File/Open Demo", None, Action::Demo),
             ("File/Quit", Some('q'), Action::Quit),
             ("Edit/Undo", Some('z'), Action::Undo),
@@ -461,59 +623,178 @@ impl Ui {
                 None,
                 Action::CountSound(rhythm::Pattern::SideStick),
             ),
-            ("Edit/Select All Notes", Some('a'), Action::SelectNotes),
+            (
+                "Edit/Piano Roll/Set Selection Velocity…",
+                None,
+                Action::GroupVelocity,
+            ),
+            (
+                "Edit/Patterns/Save Selection as Pattern…",
+                None,
+                Action::SavePattern,
+            ),
+            (
+                "Edit/Patterns/Insert Pattern at Playhead…",
+                None,
+                Action::InsertPattern,
+            ),
+            (
+                "Edit/Patterns/Program Drum Steps…",
+                None,
+                Action::ProgramDrums,
+            ),
+            ("Edit/Select All Notes", Some('a'), Action::SelectAllNotes),
             ("Edit/Cut Notes", Some('x'), Action::CutNotes),
             ("Edit/Copy Notes", Some('c'), Action::CopyNotes),
             ("Edit/Paste Notes at Cursor", Some('v'), Action::PasteNotes),
             ("Edit/Duplicate Notes", Some('d'), Action::DuplicateNotes),
+            ("Edit/Delete Notes", None, Action::DeleteNote),
             (
-                "Piano roll/Lane/Hidden",
+                "Edit/Piano Roll/Lane/Hidden",
                 None,
                 Action::ChooseLane(piano::Lane::Hidden),
             ),
             (
-                "Piano roll/Lane/Velocity",
+                "Edit/Piano Roll/Lane/Velocity",
                 None,
                 Action::ChooseLane(piano::Lane::Velocity),
             ),
             (
-                "Piano roll/Lane/Expression (CC11)",
+                "Edit/Piano Roll/Lane/Expression (CC11)",
                 None,
                 Action::ChooseLane(piano::Lane::Expression),
             ),
             (
-                "Piano roll/Lane/Sustain (CC64)",
+                "Edit/Piano Roll/Lane/Sustain (CC64)",
                 None,
                 Action::ChooseLane(piano::Lane::Sustain),
             ),
             (
-                "Piano roll/Pattern rhythm/Snap",
+                "Edit/Piano Roll/Pattern Rhythm/Snap",
                 None,
                 Action::PatternGrid(false),
             ),
             (
-                "Piano roll/Pattern rhythm/Triplet",
+                "Edit/Piano Roll/Pattern Rhythm/Triplet",
                 None,
                 Action::PatternGrid(true),
             ),
             (
-                "Piano roll/Voicing/Close",
+                "Edit/Piano Roll/Voicing/Close",
                 None,
                 Action::PatternSpread(false),
             ),
             (
-                "Piano roll/Voicing/Octave spread",
+                "Edit/Piano Roll/Voicing/Octave Spread",
                 None,
                 Action::PatternSpread(true),
             ),
-            ("Piano roll/Commit preview", None, Action::CommitPattern),
-            ("Piano roll/Discard preview", None, Action::CancelPattern),
-            ("Edit/Delete Notes", None, Action::DeleteNote),
-            ("Edit/Quantize Notes", None, Action::SnapNote),
+            (
+                "Edit/Piano Roll/Commit Preview",
+                None,
+                Action::CommitPattern,
+            ),
+            (
+                "Edit/Piano Roll/Discard Preview",
+                None,
+                Action::CancelPattern,
+            ),
+            (
+                "Edit/Harmony/Accompaniment/Link Progression…",
+                None,
+                Action::LinkAccompaniment,
+            ),
+            (
+                "Edit/Harmony/Accompaniment/Settings/Bass…",
+                None,
+                Action::ShapeAccompaniment(0),
+            ),
+            (
+                "Edit/Harmony/Accompaniment/Settings/Pad…",
+                None,
+                Action::ShapeAccompaniment(1),
+            ),
+            (
+                "Edit/Harmony/Accompaniment/Settings/Arpeggio…",
+                None,
+                Action::ShapeAccompaniment(2),
+            ),
+            (
+                "Edit/Harmony/Accompaniment/Preview Together",
+                None,
+                Action::PreviewAccompaniment,
+            ),
+            (
+                "Edit/Harmony/Accompaniment/Toggle Follow Chords",
+                None,
+                Action::FollowAccompaniment,
+            ),
+            (
+                "Edit/Harmony/Accompaniment/Convert to MIDI",
+                None,
+                Action::ConvertAccompaniment,
+            ),
+            (
+                "Edit/Harmony/Generate Chords…",
+                None,
+                Action::GenerateHarmony(0),
+            ),
+            (
+                "Edit/Harmony/Generate Arpeggio…",
+                None,
+                Action::GenerateHarmony(1),
+            ),
+            (
+                "Edit/Harmony/Generate Bass…",
+                None,
+                Action::GenerateHarmony(2),
+            ),
+            (
+                "Edit/Piano Roll/Toggle Ghost Notes",
+                None,
+                Action::ToggleGhosts,
+            ),
+            ("Edit/Quantize Selected Notes", None, Action::SnapNote),
             (
                 "Track/Record into selected track",
                 Some('r'),
                 Action::RecordSelected,
+            ),
+            (
+                "Track/Repeat First Audio Clip at Playhead",
+                None,
+                Action::RepeatWave,
+            ),
+            (
+                "Track/WAV Snap/Off",
+                None,
+                Action::WaveSnap(track_view::Snap::Off),
+            ),
+            (
+                "Track/WAV Snap/Beat",
+                None,
+                Action::WaveSnap(track_view::Snap::Beat),
+            ),
+            (
+                "Track/WAV Snap/Bar",
+                None,
+                Action::WaveSnap(track_view::Snap::Bar),
+            ),
+            ("Track/Audio/Edit Clip at Playhead…", None, Action::EditWave),
+            (
+                "Track/Audio/Edit Clip Gain Automation…",
+                None,
+                Action::WaveEnvelope,
+            ),
+            (
+                "Track/Audio/Split Clip at Playhead",
+                None,
+                Action::SplitWave,
+            ),
+            (
+                "Track/Bounce MIDI through VST Instrument…",
+                None,
+                Action::BounceVstTrack,
             ),
             ("Track/Add Track", None, Action::AddTrack),
             ("Track/Remove Track", None, Action::RemoveTrack),
@@ -565,6 +846,28 @@ impl Ui {
             ),
             ("Playback/Load SoundFont…", None, Action::LoadFont),
             ("Playback/Refresh Devices", None, Action::Refresh),
+            ("Playback/Audio input latency…", None, Action::InputLatency),
+            (
+                "Track/Punch/Set Punch In at Playhead",
+                None,
+                Action::PunchIn,
+            ),
+            (
+                "Track/Punch/Set Punch Out at Playhead",
+                None,
+                Action::PunchOut,
+            ),
+            ("Track/Punch/Clear Punch Range", None, Action::PunchClear),
+            (
+                "Playback/Measure audio input latency",
+                None,
+                Action::MeasureLatency,
+            ),
+            (
+                "File/Clean Up Unused Recordings…",
+                None,
+                Action::CleanRecordings,
+            ),
         ] {
             menu_item(&mut menu, path, key, tx, action);
         }
@@ -618,17 +921,16 @@ impl Ui {
             arrow.set_tooltip(hint);
             arrow.emit(tx, Action::TempoStep(step));
         }
-        flat_label(785, 43, 43, 29, "Output", 13, SUBTLE);
-        let mut output = Choice::new(829, 43, 114, 29, None);
-        output.add_choice("Software SoundFont");
-        output.set_value(0);
-        output.emit(tx, Action::OutputChanged);
-        button(950, 43, 76, "Load SF2…", tx, Action::LoadFont);
-        let font = flat_label(793, 682, 228, 29, "Choose an SF2 file", 12, SUBTLE);
+        button(804, 43, 125, "Audio / MIDI…", tx, Action::Devices);
 
         flat_label(16, 85, 37, 25, "View", 13, SUBTLE);
-        let add_track = button(232, 83, 68, "+ Track", tx, Action::AddTrack);
+        let mut add_track = button(232, 83, 68, "+ Add", tx, Action::AddTrack);
         let mut remove_track = button(306, 83, 32, "−", tx, Action::RemoveTrack);
+        add_track.set_frame(FrameType::FlatBox);
+        add_track.set_color(Color::from_rgb(41, 81, 77));
+        add_track.set_tooltip("Add a MIDI track");
+        remove_track.set_frame(FrameType::FlatBox);
+        remove_track.set_color(PANEL);
         remove_track.set_tooltip("Remove selected track");
         let mut piano_track = Choice::new(232, 83, 106, 29, None);
         piano_track.set_tooltip("Choose the track to edit in the piano roll");
@@ -638,14 +940,7 @@ impl Ui {
             }
         });
         piano_track.hide();
-        button(
-            16,
-            633,
-            215,
-            "SoundFont presets…",
-            tx,
-            Action::BrowsePresets,
-        );
+        button(16, 633, 100, "Presets…", tx, Action::BrowsePresets);
         menu.add(
             "Playback/Play or pause",
             Shortcut::None,
@@ -671,19 +966,10 @@ impl Ui {
         let mut length = Choice::new(951, 84, 93, 28, None);
         length.add_choice("Quarter|Eighth|16th|32nd");
         length.set_value(2);
-        let mut roll_tool = Choice::new(1050, 84, 99, 28, None);
-        roll_tool.add_choice(
-            "Pencil|Select|Velocity|Chord tone|Chord shape|1st inversion|Arp up|Arp down|Fit motif",
-        );
-        roll_tool.set_value(0);
-        roll_tool.set_tooltip("Piano roll tool. Use Shift to extend the selection.");
-        roll_tool.set_callback(move |tool| {
-            if let Some(&mode) = piano::Tool::OPTIONS.get(tool.value() as usize) {
-                tx.send(Action::RollTool(mode));
-            }
-        });
 
         let mut arrangement = Frame::new(16, 120, WIDTH - 32, 230, None);
+        let preview = Rc::new(std::cell::Cell::new(None));
+        let drawn_preview = Rc::clone(&preview);
         let data = Rc::clone(model);
         arrangement.draw(move |f| {
             if let Ok(m) = data.try_borrow() {
@@ -691,24 +977,39 @@ impl Ui {
                     mixer::paint(f, &m);
                     return;
                 }
-                track_view::draw_tracks(f, &m);
+                track_view::draw_tracks(f, &m, drawn_preview.get());
                 track_view::draw_playhead(f, &m, track_view::GUTTER);
             }
         });
         let data = Rc::clone(model);
         let mut mixer_drag = None;
+        let mut wave_drag = None;
         arrangement.handle(move |f, e| {
             data.try_borrow().is_ok_and(|m| {
                 if m.mixer {
                     mixer::handle(f, &m, e, tx, &mut mixer_drag)
                 } else {
-                    track_view::handle(f, &m, e, tx)
+                    track_view::handle(f, &m, e, tx, &mut wave_drag, &preview)
                 }
             })
         });
         let mut grid = Frame::new(16, 350, WIDTH - 32, 272, None);
         grid.set_frame(FrameType::FlatBox);
         piano::install(&mut grid, model, tx);
+        // Studio's Select/Pencil selector, extended with Orch's velocity and chord tools.
+        let mut roll_tool = Choice::new(124, 633, 107, 26, None);
+        roll_tool.add_choice(
+            "Pencil|Select|Velocity|Chord tone|Chord shape|1st inversion|Arp up|Arp down|Fit motif",
+        );
+        roll_tool.set_value(0);
+        roll_tool.set_tooltip(
+            "Piano roll tool. Shift or Ctrl extends the selection; double-click edits a note.",
+        );
+        roll_tool.set_callback(move |tool| {
+            if let Some(&mode) = piano::Tool::OPTIONS.get(tool.value() as usize) {
+                tx.send(Action::RollTool(mode));
+            }
+        });
         let start_label = flat_label(249, 634, 76, 24, "Start tick", 13, SUBTLE);
         let start = number(323, 633, 75, 0);
         let key_label = flat_label(412, 634, 28, 24, "Key", 13, SUBTLE);
@@ -724,11 +1025,7 @@ impl Ui {
         toggle_editor.add_choice("Split view|Full track view|Full piano roll|Track mixer");
         toggle_editor.set_value(0);
         toggle_editor.emit(tx, Action::ToggleEditor);
-        let mut midi_input = Choice::new(797, 7, 168, 28, None);
-        midi_input.add_choice("MIDI input…");
-        midi_input.set_value(0);
-        midi_input.set_tooltip("Choose a MIDI input, then press Record.");
-        let mut metronome = fltk::button::ToggleButton::new(1030, 43, 116, 29, "Metronome");
+        let mut metronome = fltk::button::ToggleButton::new(945, 43, 116, 29, "Metronome");
         metronome.set_tooltip("Toggle the click or drum pattern, including during playback.");
         metronome.emit(tx, Action::MetronomeChanged);
         let mut rhythm = Choice::new(1049, 84, 115, 28, None);
@@ -740,34 +1037,31 @@ impl Ui {
         record.set_label_color(Color::Red);
         record.set_tooltip("Start a new MIDI take. Press Stop to keep it.");
 
-        let mut audio_device = Choice::new(974, 7, 190, 29, None);
-        audio_device.add_choice("System default");
-        audio_device.set_value(0);
-        audio_device.set_tooltip("Audio destination for the software SoundFont synthesizer.");
-        audio_device.emit(tx, Action::OutputChanged);
         let mut piano_dock = button(1035, 631, 129, "Virtual piano", tx, Action::VirtualKeyboard);
         piano_dock.set_tooltip(
             "Open the piano. Its note keys stay playable in the main window when docked.",
         );
+        let mut commit_pattern = button(600, 683, 129, "Commit pattern", tx, Action::CommitPattern);
+        commit_pattern.set_tooltip("Add the previewed chord or motif notes. Esc discards them.");
+        commit_pattern.hide();
         let status = flat_label(
             16,
             682,
             570,
             32,
-            "Select a track or double-click a lane to edit its notes.",
+            "Double-click a MIDI lane to edit notes or a WAV clip to set its start.",
             13,
             SUBTLE,
         );
 
-        let commit_pattern = button(600, 683, 129, "Commit pattern", tx, Action::CommitPattern);
         let piano_tools = vec![
+            roll_tool.as_base_widget(),
             pitch_label.as_base_widget(),
             pitch.as_base_widget(),
             snap_label.as_base_widget(),
             snap.as_base_widget(),
             length_label.as_base_widget(),
             length.as_base_widget(),
-            roll_tool.as_base_widget(),
             start_label.as_base_widget(),
             start.as_base_widget(),
             key_label.as_base_widget(),
@@ -801,6 +1095,48 @@ impl Ui {
         mixer_scroll.set_linesize(1);
         mixer_scroll.set_callback(move |bar| tx.send(Action::ScrollMixer(bar.value() as usize)));
         win.end();
+        let mut devices = Window::new(180, 160, 556, 320, "Audio and MIDI");
+        devices.set_color(BG);
+        flat_label(18, 14, 520, 25, "Input devices", 16, TEXT);
+        flat_label(18, 48, 113, 28, "MIDI controller", 13, SUBTLE);
+        flat_label(18, 86, 113, 28, "Audio input", 13, SUBTLE);
+        flat_label(18, 142, 520, 25, "Playback", 16, TEXT);
+        flat_label(18, 176, 113, 28, "MIDI output", 13, SUBTLE);
+        flat_label(18, 214, 113, 28, "Audio output", 13, SUBTLE);
+        let mut output = Choice::new(137, 176, 399, 28, None);
+        output.add_choice("Software SoundFont");
+        output.set_value(0);
+        output.emit(tx, Action::OutputChanged);
+        button(137, 251, 93, "Load SF2…", tx, Action::LoadFont);
+        let font = flat_label(238, 251, 298, 29, "Choose an SF2 file", 12, SUBTLE);
+        let mut audio_input = Choice::new(137, 86, 399, 28, None);
+        audio_input.add_choice("Audio input…");
+        audio_input.set_value(0);
+        audio_input.set_tooltip(
+            "Choose a microphone or audio-interface input, then press Record to capture a WAV take.",
+        );
+        audio_input.emit(tx, Action::AudioInputChanged);
+        // IMPROVEMENT: live input level, shown whenever an audio input is selected.
+        let mut input_level = fltk::misc::Progress::new(137, 117, 399, 5, None);
+        input_level.set_minimum(0.0);
+        input_level.set_maximum(100.0);
+        input_level.set_value(0.0);
+        input_level.set_color(Color::from_rgb(30, 34, 42));
+        input_level.set_selection_color(Color::from_rgb(70, 190, 110));
+        input_level.set_frame(fltk::enums::FrameType::FlatBox);
+        input_level.set_tooltip("Input level of the selected audio input");
+        let mut midi_input = Choice::new(137, 48, 399, 28, None);
+        midi_input.add_choice("No MIDI controller");
+        midi_input.set_value(0);
+        midi_input.set_tooltip("Play or record with a MIDI keyboard or controller.");
+        midi_input.emit(tx, Action::MidiInputChanged);
+        let mut audio_device = Choice::new(137, 214, 399, 28, None);
+        audio_device.add_choice("System default");
+        audio_device.set_value(0);
+        audio_device.set_tooltip("Audio destination for the software SoundFont synthesizer.");
+        audio_device.emit(tx, Action::OutputChanged);
+        button(18, 279, 112, "Rescan devices", tx, Action::Refresh);
+        devices.end();
         // Keep controls at native size; only the editor expands across a wide window.
         let anchored: Vec<_> = (0..win.children())
             .filter_map(|i| win.child(i))
@@ -822,10 +1158,8 @@ impl Ui {
         win.resize_callback(move |_, _, _, w, h| {
             for (widget, (x, y, width, height)) in &anchored {
                 let mut widget = widget.clone();
-                let right = *y == 7 && *x >= 797;
-                let px = if right { x + w - WIDTH } else { *x };
                 let py = if *y >= 631 { y + h - HEIGHT } else { *y };
-                widget.resize(px, py, if *y == 0 { w - 395 } else { *width }, *height);
+                widget.resize(*x, py, if *y == 0 { w } else { *width }, *height);
             }
             let mut grid = layout_grid.clone();
             let mut tracks = layout_tracks.clone();
@@ -889,11 +1223,15 @@ impl Ui {
             remove_track,
             keyboard: keyboard::Keyboard::new(tx),
             last_stop: None,
+            piano_error: None,
             presets: Vec::new(),
             bpm,
             output,
             audio_device,
             midi_input,
+            devices,
+            audio_input,
+            input_level,
             font,
             looping,
             metronome,
@@ -910,9 +1248,9 @@ impl Ui {
             toggle_editor,
             navigation_tools,
             piano_tools,
-            commit_pattern,
 
             status,
+            commit_pattern,
             clock,
             chord,
             key_signature,
@@ -935,6 +1273,21 @@ impl Ui {
     }
 
     fn sync(&mut self, model: &mut Model) {
+        if self.keyboard.connected() || model.midi_monitor.is_some() {
+            match connect_piano(self, model) {
+                Ok(()) => self.piano_error = None,
+                Err(error) => {
+                    self.keyboard.disconnect();
+                    // Report only when the failure changes; sync runs after every
+                    // action and must not overwrite "Playing", "Saved", etc.
+                    let message = error.to_string();
+                    if self.piano_error.as_deref() != Some(&message) {
+                        self.status.set_label(&message);
+                        self.piano_error = Some(message);
+                    }
+                }
+            }
+        }
         let path = model
             .path
             .as_ref()
@@ -942,9 +1295,10 @@ impl Ui {
             .map(|name| name.to_string_lossy())
             .unwrap_or_else(|| "Untitled MIDI".into());
         self.win.set_label(&format!(
-            "{}{} — Nu Digi Orch",
+            "{}{} — Nu Digi Orch {}",
             if model.dirty { "* " } else { "" },
-            path
+            path,
+            env!("CARGO_PKG_VERSION")
         ));
         if model.track_view {
             self.piano_track.hide();
@@ -976,11 +1330,24 @@ impl Ui {
         self.beat.set_value(&(model.view_beat + 1).to_string());
         self.pitch.set_value(&model.high_key.to_string());
         model.step = division(model.song.ppq, self.snap.value());
-        model.cache_music();
-        let roll = (model.edit_revision, model.track);
-        if model.cached_roll != Some(roll) {
+        if model.mixer {
+            model.lanes.clear();
+            model.notes.clear();
+        } else if model.track_view {
+            model.lanes = model
+                .song
+                .tracks
+                .iter()
+                .map(|track| track.notes())
+                .collect();
             model.notes.clone_from(&model.lanes[model.track]);
-            model.cached_roll = Some(roll);
+        } else {
+            model.notes = track.notes();
+            model.lanes = if model.ghost_notes {
+                model.song.tracks.iter().map(song::Track::notes).collect()
+            } else {
+                Vec::new()
+            };
         }
         let width = self.win.w() - 32 - if model.mixer { 0 } else { SCROLL };
         let height = self.win.h() - 228 - SCROLL;
@@ -1026,6 +1393,7 @@ impl Ui {
                 bar.hide();
             }
         }
+        model.last_beat = model.song.end_tick().div_ceil(u64::from(model.song.ppq));
         self.sync_scrollbars(model);
         for tool in &mut self.piano_tools {
             if model.tracks_only {
@@ -1050,8 +1418,13 @@ impl Ui {
         } else {
             2
         });
-        // Event indices can change after a track edit or import. Drop stale selections.
-        if !model.selected.is_empty() && !model.tracks_only {
+        if model.shown_track != model.track {
+            model.shown_track = model.track;
+            model.pattern_preview.clear();
+            model.selected.clear();
+        }
+        if !model.selected.is_empty() {
+            // Drop selections that an edit, undo or track switch made stale.
             let notes: std::collections::HashSet<_> = model.notes.iter().copied().collect();
             model.selected.retain(|note| notes.contains(note));
         }
@@ -1062,11 +1435,12 @@ impl Ui {
                 .set_value(&(note.end - note.start).to_string());
             self.velocity.set_value(&note.velocity.to_string());
         }
-        if !model.tracks_only && !model.pattern.is_empty() {
+        if !model.tracks_only && !model.pattern_preview.is_empty() {
             self.commit_pattern.show();
         } else {
             self.commit_pattern.hide();
         }
+        model.cache_music();
         self.update_music_display(model);
         self.grid.redraw();
         self.arrangement.redraw();
@@ -1207,6 +1581,49 @@ impl Ui {
         Ok(())
     }
 
+    fn audio_choice(&self, model: &Model) -> Option<AudioChoice> {
+        self.audio_input
+            .value()
+            .checked_sub(1)
+            .and_then(|index| model.audio_inputs.get(index as usize))
+            .cloned()
+    }
+
+    /// Reopens the level meter for the selected input and loads its saved latency.
+    fn restart_meter(&mut self, model: &mut Model) -> song::Result<()> {
+        model.input_meter = None;
+        self.input_level.set_value(0.0);
+        let Some((name, ordinal, routing)) = self.audio_choice(model) else {
+            return Ok(());
+        };
+        model.input_latency_ms = model
+            .settings
+            .get_u32(&audio_input::latency_key(&name, ordinal))
+            .filter(|ms| *ms <= 1000)
+            .unwrap_or(0);
+        if model.audio_recorder.is_none() {
+            let device = audio_input::find_input(&name, ordinal)?;
+            model.input_meter = Some(audio_input::InputMeter::start(&device.device, routing)?);
+        }
+        Ok(())
+    }
+
+    /// Maps a peak to the meter: -60 dBFS..0 dBFS fills the bar, red when clipping.
+    fn show_level(&mut self, peak: f32) {
+        let db = 20.0 * peak.max(1e-6).log10();
+        let value = f64::from(((db + 60.0) / 60.0 * 100.0).clamp(0.0, 100.0));
+        self.input_level.set_selection_color(if peak >= 1.0 {
+            Color::Red
+        } else if db > -6.0 {
+            Color::from_rgb(230, 190, 60)
+        } else {
+            Color::from_rgb(70, 190, 110)
+        });
+        if (self.input_level.value() - value).abs() >= 0.5 {
+            self.input_level.set_value(value);
+        }
+    }
+
     fn refresh_outputs(&mut self, model: &mut Model) {
         let prior = self
             .output
@@ -1271,15 +1688,429 @@ impl Ui {
             .get(self.midi_input.value().saturating_sub(1) as usize)
             .filter(|_| self.midi_input.value() > 0)
             .map(|port| port.name.clone());
+        let prior_audio = model
+            .audio_inputs
+            .get(self.audio_input.value().saturating_sub(1) as usize)
+            .filter(|_| self.audio_input.value() > 0)
+            .cloned();
+        // Release the device before enumerating: some drivers hide devices that are open.
+        model.input_meter = None;
+        model.audio_inputs = audio_input::input_devices()
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|device| {
+                audio_input::Routing::options(device.channels)
+                    .into_iter()
+                    .map(move |routing| (device.name.clone(), device.ordinal, routing))
+            })
+            .collect();
+        self.audio_input.clear();
+        self.audio_input.add_choice("Audio input…");
+        for (name, ordinal, routing) in &model.audio_inputs {
+            // Identical interfaces are numbered so they stay distinguishable.
+            let name = if *ordinal > 0 {
+                format!("{name} ({})", ordinal + 1)
+            } else {
+                name.clone()
+            };
+            self.audio_input
+                .add_choice(&menu_label(&format!("{name} · {}", routing.label())));
+        }
+        let index =
+            prior_audio.and_then(|prior| model.audio_inputs.iter().position(|i| *i == prior));
+        self.audio_input
+            .set_value(index.map_or(0, |i| i as i32 + 1));
+        if let Err(error) = self.restart_meter(model) {
+            self.status
+                .set_label(&format!("Audio input level unavailable · {error}"));
+        }
         model.inputs = recording::inputs().unwrap_or_default();
+        self.fill_midi_inputs(model, prior.as_deref());
+    }
+
+    /// Rebuilds the controller menu and selects `select` if it is present.
+    fn fill_midi_inputs(&mut self, model: &Model, select: Option<&str>) {
         self.midi_input.clear();
-        self.midi_input.add_choice("MIDI input…");
+        self.midi_input.add_choice("No MIDI controller");
         for device in &model.inputs {
             self.midi_input.add_choice(&menu_label(&device.name));
         }
-        let index = prior.and_then(|name| model.inputs.iter().position(|port| port.name == name));
+        let index = select.and_then(|name| {
+            model
+                .inputs
+                .iter()
+                .position(|port| recording::same_device(&port.name, name))
+        });
         self.midi_input.set_value(index.map_or(0, |i| i as i32 + 1));
     }
+}
+
+/// Finishes the running audio take, if any, and places it on the timeline.
+/// Returns a status message, or `None` when no audio input was recording.
+fn finish_audio_take(model: &mut Model) -> song::Result<Option<String>> {
+    let Some(recorder) = model.audio_recorder.take() else {
+        return Ok(None);
+    };
+    let target = model.record_audio_target.take();
+    let take = recorder.finish()?;
+    let discard = |message: &str| {
+        let _ = std::fs::remove_file(&take.path);
+        Ok(Some(message.to_string()))
+    };
+    let Some(first_sample) = take.first_sample else {
+        return discard("The audio input delivered no samples.");
+    };
+    let Some(placed) = audio_input::place_take(
+        model.record_offset,
+        model.record_lead,
+        first_sample,
+        u64::from(model.input_latency_ms) * 1000,
+        take.rate,
+        take.frames,
+    ) else {
+        return discard("The audio take ended during the count-in.");
+    };
+    let wave = wave::Wave::open(&take.path)?;
+    let mut edit = wave::ClipEdit::full(&wave);
+    // Non-destructive trim: the count-in and latency stay in the file.
+    edit.first = placed.trim_frames.min(edit.last.saturating_sub(1));
+    let clock = model.song.tempo_clock();
+    let target = target.filter(|&index| index < model.song.tracks.len());
+    let punch = model.record_punch.clone().filter(|_| target.is_some());
+    let mut start_micros = placed.start_micros;
+    if let Some(range) = &punch {
+        // Keep only the punch range (plus crossfade margins) of the new take.
+        match punch::take_piece(&edit, wave.rate, start_micros, range) {
+            Some(piece) => {
+                start_micros = piece.start;
+                edit = piece.edit;
+            }
+            None => return discard("The audio take did not reach the punch range."),
+        }
+    }
+    let clip = wave::Clip {
+        start: clock(start_micros),
+        wave,
+        edit,
+    };
+    model.checkpoint();
+    let index = match target {
+        Some(index) => {
+            if let Some(range) = &punch {
+                // Existing clips are cut around the range so the take replaces them there.
+                let old = std::mem::take(&mut model.song.tracks[index].clips);
+                for existing in old {
+                    let at = tick_time(&clock, existing.start, u64::MAX);
+                    for piece in punch::around(&existing.edit, existing.wave.rate, at, range) {
+                        model.song.tracks[index].clips.push(wave::Clip {
+                            start: clock(piece.start),
+                            wave: existing.wave.clone(),
+                            edit: piece.edit,
+                        });
+                    }
+                }
+            }
+            model.song.tracks[index].clips.push(clip);
+            index
+        }
+        None => {
+            let number = model
+                .song
+                .tracks
+                .iter()
+                .filter(|track| track.name().starts_with("Audio take"))
+                .count()
+                + 1;
+            let mut track = song::Track::default();
+            track.rename(&format!("Audio take {number}"));
+            track.clips.push(clip);
+            model.song.tracks.push(track);
+            model.song.tracks.len() - 1
+        }
+    };
+    model.track = index;
+    model.track_scroll = index;
+    model.mixer_scroll = index;
+    model.dirty = true;
+    let mut status = format!(
+        "Audio take added ({:.1} s at {} Hz) · {}",
+        take.frames as f64 / f64::from(take.rate),
+        take.rate,
+        take.path.display()
+    );
+    if take.dropped > 0 {
+        status.push_str(&format!(
+            " · {} frames dropped: the disk could not keep up",
+            take.dropped
+        ));
+    }
+    if take.truncated {
+        status.push_str(" · stopped at the maximum take length");
+    }
+    Ok(Some(status))
+}
+
+/// Returns the shared connection for MIDI output `index`, opening it on first use.
+/// Reusing one connection avoids "device in use" errors from single-client drivers.
+fn midi_connection(model: &mut Model, index: usize) -> song::Result<audio::SharedMidiOut> {
+    let port = model
+        .outputs
+        .get(index)
+        .ok_or("Refresh MIDI outputs and choose a device.")?;
+    if let Some((name, connection)) = &model.midi_out {
+        if *name == port.name {
+            return Ok(connection.clone());
+        }
+    }
+    // Close the previous port before opening another one.
+    model.midi_out = None;
+    let connection = audio::connect_output(&port.port)?;
+    model.midi_out = Some((port.name.clone(), connection.clone()));
+    Ok(connection)
+}
+
+/// A piano output plus, when the GS fallback was chosen, a note to show the user.
+type PianoRoute = (Option<(String, audio::SharedMidiOut)>, Option<String>);
+
+/// Where the virtual piano sounds: the selected MIDI output, else the SoundFont, else
+/// Windows' built-in GS Wavetable Synth. The fallback changes only the piano's route,
+/// not the playback output, so WAV-only projects keep playing through software audio.
+fn piano_route(ui: &mut Ui, model: &mut Model) -> song::Result<PianoRoute> {
+    let index = match ui.output.value().checked_sub(1) {
+        Some(index) => index as usize,
+        None if model.font.is_some() => return Ok((None, None)),
+        None => match model
+            .outputs
+            .iter()
+            .position(|output| audio::is_gs_wavetable(&output.name))
+        {
+            Some(index) => {
+                let note = format!(
+                    "No SoundFont loaded · the virtual piano plays through {}.",
+                    model.outputs[index].name
+                );
+                let name = model.outputs[index].name.clone();
+                return Ok((Some((name, midi_connection(model, index)?)), Some(note)));
+            }
+            None => return Ok((None, None)),
+        },
+    };
+    let name = model
+        .outputs
+        .get(index)
+        .map(|output| output.name.clone())
+        .ok_or("Refresh MIDI outputs and choose a device.")?;
+    Ok((Some((name, midi_connection(model, index)?)), None))
+}
+
+/// Settings key holding the last chosen MIDI output name ("" = Software SoundFont).
+const OUTPUT_KEY: &str = "midi-output";
+
+/// Selects the startup output: the one chosen last time, otherwise on Windows the
+/// built-in Microsoft GS Wavetable Synth. The port is opened now so a missing or busy
+/// device is reported at startup instead of on the first note.
+fn startup_output(ui: &mut Ui, model: &mut Model) {
+    let index = match model.settings.get(OUTPUT_KEY) {
+        // The user chose Software SoundFont; respect it.
+        Some("") => return,
+        // A saved device that is not plugged in leaves the software default in place.
+        Some(name) => model.outputs.iter().position(|output| output.name == name),
+        // First run: GS cannot play WAV clips, so keep software output for audio projects.
+        None if cfg!(windows) && !model.song.tracks.iter().any(|track| track.is_audio()) => model
+            .outputs
+            .iter()
+            .position(|output| audio::is_gs_wavetable(&output.name)),
+        None => None,
+    };
+    let Some(index) = index else {
+        return;
+    };
+    ui.output.set_value(index as i32 + 1);
+    let name = model.outputs[index].name.clone();
+    match midi_connection(model, index) {
+        Ok(_) => ui.status.set_label(&format!("MIDI output: {name}")),
+        Err(error) => {
+            ui.output.set_value(0);
+            model.midi_out = None;
+            ui.status.set_label(&format!(
+                "{name} is unavailable ({error}); using software output."
+            ));
+        }
+    }
+}
+
+/// Points the virtual piano at the current output without showing its window.
+fn connect_piano(ui: &mut Ui, model: &mut Model) -> song::Result<()> {
+    let (midi, note) = piano_route(ui, model)?;
+    let device = ui
+        .audio_device
+        .value()
+        .checked_sub(1)
+        .and_then(|index| model.sound_devices.get(index as usize));
+    let changed = ui.keyboard.connect(
+        model.font.as_ref(),
+        midi,
+        &model.song.tracks[model.track],
+        model.effects.clone(),
+        device,
+    )?;
+    // Announce the GS fallback only when the route actually switches to it.
+    if let Some(note) = note.filter(|_| changed) {
+        ui.status.set_label(&note);
+    }
+    Ok(())
+}
+
+/// Settings key holding the last chosen MIDI controller name ("" = none).
+const INPUT_KEY: &str = "midi-input";
+
+fn connect_midi_input(ui: &mut Ui, model: &mut Model) -> song::Result<()> {
+    ui.keyboard.release_controller(false);
+    model.midi_monitor = None;
+    model.midi_input_name = None;
+    model.midi_lost = None;
+    let Some(port) = ui
+        .midi_input
+        .value()
+        .checked_sub(1)
+        .and_then(|index| model.inputs.get(index as usize))
+    else {
+        return Ok(());
+    };
+    // The controller plays through the piano's live route on the MIDI driver thread.
+    match recording::Recording::start(&port.port, ui.keyboard.thru()) {
+        Ok(input) => {
+            ui.status
+                .set_label(&format!("MIDI controller: {}", port.name));
+            model.midi_input_name = Some(port.name.clone());
+            model.midi_monitor = Some(input);
+            model.midi_checked = std::time::Instant::now();
+            Ok(())
+        }
+        Err(error) => {
+            ui.midi_input.set_value(0);
+            Err(error)
+        }
+    }
+}
+
+/// Reopens the controller chosen last session, or waits for it to be plugged in.
+fn startup_midi_input(ui: &mut Ui, model: &mut Model) {
+    let Some(name) = model
+        .settings
+        .get(INPUT_KEY)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    ui.fill_midi_inputs(model, Some(&name));
+    if ui.midi_input.value() == 0 {
+        model.midi_lost = Some(name);
+        return;
+    }
+    if let Err(error) = connect_midi_input(ui, model) {
+        ui.status
+            .set_label(&format!("MIDI controller {name} is unavailable: {error}"));
+    }
+}
+
+/// Every two seconds, notices an unplugged controller (releasing its held notes so
+/// nothing hangs) and reopens it when it returns. Returns true when the route changed.
+fn watch_midi_input(ui: &mut Ui, model: &mut Model) -> bool {
+    let Some(name) = model
+        .midi_input_name
+        .clone()
+        .or_else(|| model.midi_lost.clone())
+    else {
+        return false;
+    };
+    if model.midi_checked.elapsed() < std::time::Duration::from_secs(2) {
+        return false;
+    }
+    model.midi_checked = std::time::Instant::now();
+    // A failed scan proves nothing; try again next time.
+    let Ok(inputs) = recording::inputs() else {
+        return false;
+    };
+    let present = inputs
+        .iter()
+        .any(|port| recording::same_device(&port.name, &name));
+    if model.midi_monitor.is_some() && !present {
+        // Keep what already arrived, then end held notes, also in a running take.
+        poll_midi_input(ui, model);
+        ui.keyboard.release_controller(model.recording.is_some());
+        model.midi_monitor = None;
+        model.midi_input_name = None;
+        model.midi_lost = Some(name.clone());
+        ui.status.set_label(&format!(
+            "MIDI controller {name} disconnected · it reconnects when plugged back in."
+        ));
+        return true;
+    }
+    if model.midi_monitor.is_none() && present {
+        model.inputs = inputs;
+        ui.fill_midi_inputs(model, Some(&name));
+        match connect_midi_input(ui, model) {
+            Ok(()) => ui
+                .status
+                .set_label(&format!("MIDI controller {name} reconnected.")),
+            Err(error) => {
+                model.midi_lost = Some(name.clone());
+                ui.status
+                    .set_label(&format!("MIDI controller {name} is back but busy: {error}"));
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Captures controller messages queued since the last poll. They have already sounded.
+fn poll_midi_input(ui: &Ui, model: &mut Model) {
+    let Some(input) = &model.midi_monitor else {
+        return;
+    };
+    for (micros, bytes) in input.events() {
+        let time = input.origin() + std::time::Duration::from_micros(micros);
+        ui.keyboard.controller(bytes, time);
+    }
+    let dropped = input.take_dropped();
+    model.input_dropped += dropped;
+}
+
+/// An audio-input menu entry: device name, ordinal among same-named devices, channels.
+type AudioChoice = (String, usize, audio_input::Routing);
+
+/// Lists recordings in `folder` that no clip, undo, or redo state refers to.
+/// Only regular files named like takes are considered; links are never followed.
+fn unused_recordings(model: &Model, folder: &Path) -> Vec<(PathBuf, u64)> {
+    let used: std::collections::HashSet<PathBuf> = std::iter::once(&model.song)
+        .chain(&model.undo)
+        .chain(&model.redo)
+        .flat_map(|song| &song.tracks)
+        .flat_map(|track| &track.clips)
+        .map(|clip| clip.wave.path.clone())
+        .collect();
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut unused: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let meta = entry.path().symlink_metadata().ok()?;
+            let take =
+                name.starts_with("Audio take ") && name.to_ascii_lowercase().ends_with(".wav");
+            if !take || !meta.file_type().is_file() {
+                return None;
+            }
+            let path = entry.path().canonicalize().ok()?;
+            (!used.contains(&path)).then_some((path, meta.len()))
+        })
+        .collect();
+    unused.sort();
+    unused
 }
 
 fn menu_label(label: &str) -> String {
@@ -1317,6 +2148,31 @@ fn grid_point(grid: &Frame, model: &Model, x: i32, y: i32) -> Option<GridPoint> 
     })
 }
 
+fn note_edge(grid: &Frame, model: &Model, point: GridPoint, x: i32) -> Option<(Note, bool)> {
+    let width = u64::try_from(grid.w() - roll_gutter(model)).ok()?;
+    let first = model.view_beat * u64::from(model.song.ppq);
+    let span = BEATS * u64::from(model.song.ppq);
+    let last = first + span;
+    let pixel = |tick: Tick| {
+        grid.x() + roll_gutter(model) + ((tick.clamp(first, last) - first) * width / span) as i32
+    };
+    model.notes.iter().rev().find_map(|&note| {
+        if note.key != point.key || note.start >= last || note.end <= first {
+            return None;
+        }
+        let left = pixel(note.start);
+        let right = pixel(note.end);
+        let handle = ((right - left) / 3).clamp(1, 5) as u32;
+        if note.start >= first && x.abs_diff(left) <= handle && x <= right {
+            Some((note, true))
+        } else if note.end <= last && x.abs_diff(right) <= handle && x >= left {
+            Some((note, false))
+        } else {
+            None
+        }
+    })
+}
+
 fn draw_grid(grid: &Frame, model: &Model) {
     let (x, y, w, h) = (grid.x(), grid.y(), grid.w(), grid.h());
     let width = w - roll_gutter(model);
@@ -1326,6 +2182,17 @@ fn draw_grid(grid: &Frame, model: &Model) {
     draw::set_font(Font::Helvetica, 12);
     let first_tick = model.view_beat * u64::from(model.song.ppq);
     let shown_ticks = BEATS * u64::from(model.song.ppq);
+    let chord_tones = model
+        .chords
+        .iter()
+        .rfind(|&&(tick, _)| tick <= model.playhead)
+        .and_then(|&(_, chord)| chord)
+        .map_or(0u16, |chord| {
+            chord
+                .pitches(0, 0)
+                .into_iter()
+                .fold(0, |bits, key| bits | (1 << (key % 12)))
+        });
     for row in 0..ROWS {
         let key = model.high_key - row as u8;
         let black = matches!(key % 12, 1 | 3 | 6 | 8 | 10);
@@ -1355,7 +2222,7 @@ fn draw_grid(grid: &Frame, model: &Model) {
         );
         draw::set_draw_color(Color::from_rgb(53, 66, 85));
         draw::draw_line(x, bottom - 1, x + w, bottom - 1);
-        draw::set_draw_color(if key.is_multiple_of(12) {
+        draw::set_draw_color(if chord_tones & (1 << (key % 12)) != 0 {
             ACCENT
         } else {
             SUBTLE
@@ -1399,9 +2266,17 @@ fn draw_grid(grid: &Frame, model: &Model) {
             Align::Inside | Align::Left,
         );
     }
+    let ghosts = model
+        .lanes
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| model.ghost_notes && *index != model.track)
+        .flat_map(|(_, notes)| notes.iter().map(|note| (note, true)));
+    // Drag outlines and chord previews are drawn by piano.rs on top of this grid.
+    let notes = model.notes.iter().map(|note| (note, false));
     let selected: std::collections::HashSet<_> =
         model.selected.iter().map(|note| note.on).collect();
-    for note in &model.notes {
+    for (note, ghost) in ghosts.chain(notes) {
         if note.key > model.high_key || model.high_key - note.key >= ROWS as u8 {
             continue;
         }
@@ -1419,7 +2294,9 @@ fn draw_grid(grid: &Frame, model: &Model) {
         let row = i32::from(model.high_key - note.key);
         let top = y + RULER + row * height / ROWS;
         let bottom = y + RULER + (row + 1) * height / ROWS;
-        let color = if selected.contains(&note.on) {
+        let color = if ghost {
+            Color::from_rgb(91, 105, 127)
+        } else if !ghost && selected.contains(&note.on) {
             Color::from_rgb(255, 204, 111)
         } else {
             ACCENT
@@ -1431,10 +2308,6 @@ fn draw_grid(grid: &Frame, model: &Model) {
             (bottom - top - 4).max(1),
             color,
         );
-        let fill = (right - left - 2).max(1) * i32::from(note.velocity) / 127;
-        if bottom - top >= 8 && fill > 0 {
-            draw::draw_rect_fill(left + 1, bottom - 4, fill, 2, BG);
-        }
     }
     harmony::draw_ruler(grid, model, roll_gutter(model));
     draw::pop_clip();
@@ -1480,7 +2353,7 @@ fn browse_save(title: &str, filter: &str, ext: &str) -> Option<PathBuf> {
 
 fn discard_ok(model: &Model) -> bool {
     !model.dirty
-        || dialog::choice2_default("Discard unsaved MIDI edits?", "Cancel", "Discard", "")
+        || dialog::choice2_default("Discard unsaved project edits?", "Cancel", "Discard", "")
             == Some(1)
 }
 
@@ -1535,6 +2408,8 @@ fn live_edit(model: &mut Model, messages: Vec<song::Packet>, rebuild: bool) {
     let mut messages = messages;
     if rebuild && position > 0 {
         let mut chase = song::Timeline {
+            clips: vec![],
+            audio_tracks: vec![],
             instrument_tracks: vec![],
             buses: timeline.buses.clone(),
             packets: timeline
@@ -1549,7 +2424,7 @@ fn live_edit(model: &mut Model, messages: Vec<song::Packet>, rebuild: bool) {
         messages.extend(chase.packets);
     }
     model.tick_at_time = Box::new(clock);
-    let _ = playback.edits.send(audio::PlaybackEdit {
+    playback.update(audio::PlaybackEdit {
         timeline,
         messages,
         reposition: rebuild.then_some(position),
@@ -1598,12 +2473,33 @@ fn halt_playback(model: &mut Model) {
     }
 }
 
+enum Background {
+    Export(String),
+    VstBounce {
+        source: usize,
+        result: Result<Arc<wave::Wave>, String>,
+    },
+}
+
 fn apply(
     action: Action,
     ui: &mut Ui,
     model: &mut Model,
-    background: &std::sync::mpsc::Sender<String>,
+    background: &std::sync::mpsc::Sender<Background>,
 ) -> song::Result<bool> {
+    if model.vst_bounce_in_progress
+        && !matches!(
+            action,
+            Action::Stop
+                | Action::ScrollTime(..)
+                | Action::ScrollTracks(..)
+                | Action::ScrollPitch(..)
+                | Action::ScrollMixer(..)
+                | Action::ResizeScrollbars
+        )
+    {
+        return Err("Wait for the VST track bounce to finish before editing the project.".into());
+    }
     if model.recording.is_some()
         && !matches!(
             action,
@@ -1615,6 +2511,7 @@ fn apply(
                 | Action::ScrollMixer(..)
                 | Action::ResizeScrollbars
                 | Action::VirtualKeyboard
+                | Action::Devices
                 | Action::MetronomeChanged
                 | Action::OutputChanged
                 | Action::View
@@ -1622,9 +2519,21 @@ fn apply(
                 | Action::ToggleEditor
         )
     {
-        return Err("Press Stop to finish the MIDI take first.".into());
+        return Err("Press Stop to finish the take first.".into());
     }
     match action {
+        Action::Devices => ui.devices.show(),
+        Action::MidiInputChanged => {
+            let connected = connect_midi_input(ui, model);
+            // Remember the choice (or "none") so the controller reopens next session.
+            let chosen = model.midi_input_name.clone().unwrap_or_default();
+            if model.settings.get(INPUT_KEY) != Some(chosen.as_str()) {
+                if let Err(error) = model.settings.set(INPUT_KEY, &chosen) {
+                    eprintln!("Could not save the MIDI controller choice: {error}");
+                }
+            }
+            connected?;
+        }
         Action::CountIn(beats) => {
             model.count_beats = beats;
             ui.status.set_label(if beats == 0 {
@@ -1754,24 +2663,12 @@ fn apply(
         Action::TrackEffect(track, effect, amount) => {
             if let Some(track) = model.song.tracks.get(track) {
                 track.bus.set_effect(effect, amount);
+                model.dirty = true;
             }
         }
         Action::VirtualKeyboard => {
-            let font = model
-                .font
-                .as_ref()
-                .ok_or("Load an SF2 SoundFont to play the virtual piano.")?;
-            let device = ui
-                .audio_device
-                .value()
-                .checked_sub(1)
-                .and_then(|index| model.sound_devices.get(index as usize));
-            ui.keyboard.open(
-                font,
-                &model.song.tracks[model.track],
-                model.effects.clone(),
-                device,
-            )?;
+            connect_piano(ui, model)?;
+            ui.keyboard.show();
         }
         Action::BusValue(i, col, v) => {
             let bus = if i == usize::MAX {
@@ -1792,6 +2689,7 @@ fn apply(
                 _ => gain = v as u8,
             }
             bus.set(bass, treble, gain);
+            model.dirty |= i != usize::MAX;
         }
         Action::MixPreset(master, bass, treble, gain) => {
             let bus = if master {
@@ -1800,6 +2698,7 @@ fn apply(
                 &model.song.tracks[model.track].bus
             };
             bus.set(bass, treble, gain);
+            model.dirty |= !master;
         }
         Action::Effects => {
             ui.effects.show();
@@ -1811,18 +2710,19 @@ fn apply(
             ui.status.set_label(if model.mixer {
                 "Drag volume or pan. Scroll to reach more tracks."
             } else if model.track_view {
-                "Select a track or double-click a lane to edit its notes."
+                "Double-click a MIDI lane to edit notes or a WAV clip to set its start."
             } else {
-                "Choose a piano roll tool. Drag note edges to resize. Right-click to erase."
+                "Click to add or select a note • Drag to move • Right-click to delete"
             });
         }
         Action::Lane(index, edit_notes) => {
             if index < model.song.tracks.len() {
                 model.track = index;
-                model.pattern.clear();
                 model.selected.clear();
                 model.fit_pitch();
-                if edit_notes {
+                if model.song.tracks[index].is_audio() && !model.mixer {
+                    model.track_view = true;
+                } else if edit_notes {
                     model.track_view = false;
                     model.tracks_only = false;
                 }
@@ -1839,6 +2739,7 @@ fn apply(
             }
         }
         Action::NewFromProgression => {
+            // Orch's progression wizard: preset catalog, tonic, style, tempo, repeats.
             if discard_ok(model) {
                 if let Some(song) = wizard::show() {
                     model.replace(song, None, true);
@@ -1846,6 +2747,18 @@ fn apply(
                         "Created editable drum, bass, pad, arpeggio, and rhythm tracks.",
                     );
                 }
+            }
+        }
+        Action::NewFromGenre => {
+            // Studio's builder: genre meters, per-chord durations and custom voicings.
+            if let Some(song) = song_builder::show().filter(|_| discard_ok(model)) {
+                model.replace(song, None, true);
+                model.track_view = true;
+                model.tracks_only = true;
+                model.mixer = false;
+                model.track = 1;
+                ui.status
+                    .set_label("Generated five editable accompaniment tracks.");
             }
         }
         Action::New | Action::Demo | Action::Open => {
@@ -1856,95 +2769,562 @@ fn apply(
                     _ => {
                         if let Some(path) = choose(
                             dialog::NativeFileChooserType::BrowseFile,
-                            "Open MIDI",
-                            "MIDI and Digital Orchestrator\t*.{mid,midi,rmi,orc}",
+                            "Open Project or MIDI",
+                            "Projects and MIDI\t*.{nds,mid,midi,rmi,orc}",
                         ) {
-                            let riff = model.open(path)?;
-                            ui.status.set_label(if riff {
-                                RIFF_IMPORT_STATUS
-                            } else {
-                                "MIDI opened."
-                            });
+                            ui.status.set_label(&model.open(path)?);
                         }
                     }
                 }
             }
         }
         Action::Save | Action::SaveAs => {
-            let path =
-                if matches!(action, Action::Save) && model.path.is_some() && !model.imported_riff {
-                    model.path.clone()
-                } else {
-                    browse_save("Save MIDI", "MIDI\t*.mid", "mid")
-                };
+            let path = if matches!(action, Action::Save)
+                && model.path.as_deref().is_some_and(project::is_project)
+            {
+                model.path.clone()
+            } else {
+                browse_save("Save Project", "Nu Digi project\t*.nds", "nds")
+            };
             if let Some(path) = path {
-                // Keep the original RIFF project available after saving the imported MIDI.
-                if model.imported_riff
-                    && model.path.as_ref().is_some_and(|original| {
-                        std::fs::canonicalize(original)
-                            .ok()
-                            .zip(std::fs::canonicalize(&path).ok())
-                            .is_some_and(|(original, target)| original == target)
-                    })
+                project::save(&model.song, &path)?;
+                model.path = Some(path);
+                model.dirty = false;
+                ui.status.set_label("Project saved.");
+            }
+        }
+        Action::SaveWithMedia => {
+            if let Some(path) =
+                browse_save("Save Project with Media", "Nu Digi project\t*.nds", "nds")
+            {
+                if model
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.canonicalize().ok())
+                    .zip(path.canonicalize().ok())
+                    .is_some_and(|(a, b)| a == b)
                 {
-                    return Err("Choose a different path to preserve the imported project.".into());
+                    return Err("Choose a new filename for the portable copy.".into());
+                }
+                project::save_with_media(&model.song, &path)?;
+                ui.status
+                    .set_label("Portable project copy saved. Keep its media folder alongside it.");
+            }
+        }
+        Action::ExportMidi => {
+            if let Some(path) = browse_save("Export MIDI", "MIDI\t*.mid", "mid") {
+                if !path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("mid"))
+                {
+                    return Err("Use the .mid extension for MIDI export.".into());
                 }
                 model.song.save(&path)?;
-                model.path = Some(path);
-                model.imported_riff = false;
-                model.dirty = false;
-                ui.status.set_label("MIDI saved.");
+                ui.status.set_label("MIDI tracks exported.");
+            }
+        }
+        Action::ExportOrc => {
+            if let Some(path) = browse_save("Export ORC", "Digital Orchestrator\t*.orc", "orc") {
+                if !path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("orc"))
+                {
+                    return Err("Use the .orc extension for Digital Orchestrator export.".into());
+                }
+                let summary = orc_export::export(&model.song, &path)?;
+                ui.status.set_label(&format!(
+                    "ORC exported: {} audio lane(s), {} clip(s), {:.1} s of pooled audio.",
+                    summary.lanes,
+                    summary.clips,
+                    f64::from(summary.pool_frames) / f64::from(orc_export::POOL_RATE)
+                ));
+            }
+        }
+        Action::ImportMidi => {
+            let mut chooser =
+                dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseMultiFile);
+            chooser.set_title("Import MIDI into Tracks");
+            chooser.set_filter("MIDI files\t*.{mid,midi,rmi}");
+            if !matches!(chooser.try_show()?, dialog::FileDialogAction::Success) {
+                return Ok(true);
+            }
+            let mut tracks = Vec::new();
+            for path in chooser.filenames() {
+                let song = Song::open(&path)
+                    .map_err(|error| format!("Could not import {}: {error}", path.display()))?;
+                tracks.extend(song.into_import_tracks(model.song.ppq)?);
+            }
+            if tracks.is_empty() {
+                return Err("The selected files contain no MIDI tracks.".into());
+            }
+            if model.song.tracks.len() + tracks.len() > u16::MAX as usize {
+                return Err("This import exceeds the MIDI track limit.".into());
+            }
+            let count = tracks.len();
+            let unresolved = Song::assign_free_channels(&model.song.tracks, &mut tracks);
+            model.checkpoint();
+            model.track = model.song.tracks.len();
+            model.song.tracks.extend(tracks);
+            model.selected.clear();
+            model.track_view = true;
+            model.mixer = false;
+            model.track_scroll = model.track;
+            model.fit_pitch();
+            ui.status.set_label(&if unresolved == 0 {
+                format!("Imported {count} MIDI tracks at project start.")
+            } else {
+                format!(
+                    "Imported {count} MIDI tracks; {unresolved} share a channel with a different instrument (all 15 melodic channels are in use)."
+                )
+            });
+        }
+        Action::ImportWave | Action::ImportOrcPool => {
+            let pool = matches!(action, Action::ImportOrcPool);
+            let mut chooser =
+                dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseMultiFile);
+            chooser.set_title(if pool {
+                "Add Audio from ORC"
+            } else {
+                "Import WAV"
+            });
+            chooser.set_filter(if pool {
+                "Digital Orchestrator\t*.orc"
+            } else {
+                "Wave audio\t*.wav"
+            });
+            if !matches!(chooser.try_show()?, dialog::FileDialogAction::Success) {
+                return Ok(true);
+            }
+            let paths = chooser.filenames();
+            if paths.is_empty() {
+                return Ok(true);
+            }
+            let mut sources: std::collections::HashMap<_, _> = model
+                .song
+                .tracks
+                .iter()
+                .flat_map(|track| &track.clips)
+                .map(|clip| (clip.wave.path.clone(), clip.wave.clone()))
+                .collect();
+            let mut tracks = Vec::new();
+            let mut pool_note: Option<String> = None;
+            for path in paths {
+                let path = path.canonicalize()?;
+                let name = path
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                if pool {
+                    // One track per Voyetra audio lane, keeping the lane's timing from the playhead.
+                    let (wave, voyl) = wave::Wave::try_orc_pool_with_cache(&path)
+                        .map_err(|err| format!("{}: {err}", path.display()))?
+                        .ok_or_else(|| format!("{}: no embedded WAVE form.", path.display()))?;
+                    let clock = model.song.tempo_clock();
+                    let duration = model.song.timeline().duration;
+                    let origin = tick_time(&clock, model.playhead, duration);
+                    let lanes = match orc::layout(&voyl, wave.samples.len() as u32) {
+                        Ok(layout) => layout.lanes,
+                        Err(error) => {
+                            // FIX: say why the pool arrived unplaced instead of failing silently.
+                            pool_note = Some(format!(
+                                "{}: placement table unreadable ({error}); whole pool imported.",
+                                path.display()
+                            ));
+                            vec![vec![orc::Region {
+                                at: 0,
+                                frames: 0..wave.samples.len() as u32,
+                            }]]
+                        }
+                    };
+                    let lanes: Vec<_> = lanes.into_iter().filter(|l| !l.is_empty()).collect();
+                    let count = lanes.len();
+                    for (number, regions) in lanes.into_iter().enumerate() {
+                        let mut track = song::Track::default();
+                        track.rename(&if count == 1 {
+                            name.clone()
+                        } else {
+                            format!("{name} lane {}", number + 1)
+                        });
+                        for region in regions {
+                            let micros =
+                                origin.saturating_add(orc::frame_micros(region.at, wave.rate));
+                            track
+                                .clips
+                                .push(orc::clip(&wave, region.frames, clock(micros)));
+                        }
+                        tracks.push(track);
+                    }
+                    continue;
+                }
+                let wave = match sources.entry(path.clone()) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                    std::collections::hash_map::Entry::Vacant(entry) => entry
+                        .insert(
+                            project::load_media(&path)
+                                .map_err(|err| format!("{}: {err}", path.display()))?,
+                        )
+                        .clone(),
+                };
+                let mut track = song::Track::default();
+                track.rename(&name);
+                track.clips.push(wave::Clip::new(model.playhead, wave));
+                tracks.push(track);
+            }
+            model.checkpoint();
+            model.track = model.song.tracks.len();
+            model.track_scroll = model.track;
+            model.mixer_scroll = model.track;
+            model.song.tracks.extend(tracks);
+            model.selected.clear();
+            model.track_view = true;
+            model.mixer = false;
+            match pool_note {
+                Some(note) => ui.status.set_label(&note),
+                None => ui.status.set_label(if pool {
+                    "ORC audio imported at the playhead, one track per Digital Orchestrator audio lane."
+                } else {
+                    "WAV tracks imported at the playhead."
+                }),
+            }
+        }
+        Action::RepeatWave => {
+            let mut clip = model.song.tracks[model.track]
+                .clips
+                .first()
+                .cloned()
+                .ok_or("Select an audio track first.")?;
+            if model.song.tracks[model.track]
+                .clips
+                .iter()
+                .any(|clip| clip.start == model.playhead)
+            {
+                return Err(
+                    "Choose a playhead position without an audio clip start on this track.".into(),
+                );
+            }
+            clip.start = model.playhead;
+            model.checkpoint();
+            model.song.tracks[model.track].clips.push(clip);
+        }
+        Action::WaveSnap(snap) => {
+            model.wave_snap = snap;
+            ui.status.set_label(match snap {
+                track_view::Snap::Off => "WAV snap off",
+                track_view::Snap::Beat => "WAV snap to beat",
+                track_view::Snap::Bar => "WAV snap to bar",
+            });
+        }
+        Action::MoveWave(track, clip, destination) => {
+            let Some(previous) = model
+                .song
+                .tracks
+                .get(track)
+                .and_then(|t| t.clips.get(clip))
+                .map(|clip| clip.start)
+            else {
+                return Ok(true);
+            };
+            let start = if let Some(tick) = destination {
+                tick
+            } else {
+                let Some(input) =
+                    dialog::input_default("Audio clip start (MIDI ticks)", &previous.to_string())
+                else {
+                    return Ok(true);
+                };
+                input
+                    .trim()
+                    .parse::<Tick>()
+                    .map_err(|_| "Enter a nonnegative start tick.")?
+            };
+            if start > i64::MAX as u64 {
+                return Err("The start tick is outside the supported range.".into());
+            }
+            if start != previous {
+                model.checkpoint();
+                model.song.tracks[track].clips[clip].start = start;
+                model.track = track;
+                model.selected.clear();
+            }
+        }
+        Action::EditWave | Action::SplitWave | Action::WaveEnvelope => {
+            let clock = model.song.tempo_clock();
+            let now = tick_time(&clock, model.playhead, u64::MAX);
+            let clips = &model.song.tracks[model.track].clips;
+            let (index, clip) = clips
+                .iter()
+                .enumerate()
+                .rfind(|(_, clip)| {
+                    let start = tick_time(&clock, clip.start, u64::MAX);
+                    now >= start && now - start < clip.length()
+                })
+                .ok_or("Place the playhead inside an audio clip on the selected track.")?;
+            let mut clip = clip.clone();
+            if matches!(action, Action::WaveEnvelope) {
+                let current = clip
+                    .edit
+                    .envelope
+                    .iter()
+                    .map(|(frame, gain)| format!("{frame}:{gain}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let Some(input) = dialog::input_default(
+                    "Gain points as source-frame:percent, separated by spaces. Leave blank to clear.",
+                    &current,
+                ) else { return Ok(true) };
+                let points = input
+                    .split_whitespace()
+                    .map(|part| {
+                        let (frame, gain) = part
+                            .split_once(':')
+                            .ok_or("Use source-frame:percent pairs.")?;
+                        Ok((frame.parse::<u32>()?, gain.parse::<u32>()?))
+                    })
+                    .collect::<song::Result<Vec<_>>>()?;
+                clip.edit.envelope = points.into();
+                if !clip.edit.valid(&clip.wave) {
+                    return Err(
+                        "Use up to 1024 increasing source frames and gains from 0–400%.".into(),
+                    );
+                }
+                model.checkpoint();
+                model.song.tracks[model.track].clips[index] = clip;
+            } else if matches!(action, Action::EditWave) {
+                let edit = &clip.edit;
+                let Some(input) = dialog::input_default(
+                    "Source start/end frames, fade-in/out frames, and gain percent (0–400)",
+                    &format!(
+                        "{} {} {} {} {}",
+                        edit.first, edit.last, edit.fade_in, edit.fade_out, edit.gain
+                    ),
+                ) else {
+                    return Ok(true);
+                };
+                let values = input
+                    .split_whitespace()
+                    .map(str::parse::<u32>)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let [first, last, fade_in, fade_out, gain] = values.as_slice() else {
+                    return Err("Enter five whole numbers.".into());
+                };
+                clip.edit = wave::ClipEdit {
+                    first: *first,
+                    last: *last,
+                    fade_in: *fade_in,
+                    fade_out: *fade_out,
+                    gain: *gain,
+                    envelope: clip.edit.envelope.clone(),
+                };
+                if !clip.edit.valid(&clip.wave) {
+                    return Err(
+                        "Trim and fades must fit within the source and gain must be 0–400%.".into(),
+                    );
+                }
+                model.checkpoint();
+                model.song.tracks[model.track].clips[index] = clip;
+            } else {
+                let micros = now - tick_time(&clock, clip.start, u64::MAX);
+                let relative = (u128::from(micros) * u128::from(clip.wave.rate) / 1_000_000) as u32;
+                let boundary = clip.edit.first.saturating_add(relative);
+                if boundary <= clip.edit.first || boundary >= clip.edit.last {
+                    return Err("Move the playhead farther inside the clip.".into());
+                }
+                let mut right = clip.clone();
+                right.start = model.playhead;
+                right.edit.first = boundary;
+                right.edit.fade_in = 0;
+                right.edit.fade_out = right.edit.fade_out.min(right.edit.last - boundary);
+                clip.edit.last = boundary;
+                clip.edit.fade_in = clip.edit.fade_in.min(boundary - clip.edit.first);
+                clip.edit.fade_out = 0;
+                model.checkpoint();
+                let clips = &mut model.song.tracks[model.track].clips;
+                clips[index] = clip;
+                clips.insert(index + 1, right);
+            }
+        }
+        Action::DeleteWave(track, clip) => {
+            // A queued click may refer to a clip removed by an earlier edit.
+            if model
+                .song
+                .tracks
+                .get(track)
+                .and_then(|track| track.clips.get(clip))
+                .is_none()
+            {
+                return Ok(true);
+            }
+            model.checkpoint();
+            if model.song.tracks[track].clips.len() == 1 {
+                model.song.remove_track(track);
+                model.track = model.track.min(model.song.tracks.len() - 1);
+            } else {
+                model.song.tracks[track].clips.remove(clip);
             }
         }
         Action::ExportStems => {
             if model.export_in_progress {
                 return Err("A WAV export is already running.".into());
             }
-            if let Some(directory) = choose(
+            let Some(folder) = choose(
                 dialog::NativeFileChooserType::BrowseDir,
-                "Choose a folder for WAV stems",
+                "Choose Stem Export Folder",
                 "",
-            ) {
-                let font = model
-                    .font
-                    .clone()
-                    .ok_or("Load an SF2 SoundFont to export stems.")?;
-                let mut timeline = model.song.timeline();
-                timeline.buses = timeline
-                    .buses
-                    .iter()
-                    .map(|bus| Arc::new(bus.snapshot()))
-                    .collect();
-                let names: Vec<_> = model.song.tracks.iter().map(song::Track::name).collect();
-                let background = background.clone();
-                std::thread::Builder::new()
-                    .name("stem-export".into())
-                    .spawn(move || {
-                        let status = match audio::export_stems(&directory, &font, timeline, &names)
-                        {
-                            Ok((folder, count)) => {
-                                format!("Exported {count} stems to {}", folder.display())
-                            }
-                            Err(error) => format!("Could not export stems: {error}"),
-                        };
-                        let _ = background.send(status);
-                        app::awake();
-                    })?;
-                model.export_in_progress = true;
-                ui.status.set_label("Rendering track stems…");
-            }
+            ) else {
+                return Ok(true);
+            };
+            let font = model.font.clone();
+            let mut timeline = model.song.timeline();
+            timeline.buses = timeline
+                .buses
+                .iter()
+                .map(|bus| Arc::new(bus.snapshot()))
+                .collect();
+            let names = model
+                .song
+                .tracks
+                .iter()
+                .map(song::Track::name)
+                .chain(
+                    accompaniment::ROLES
+                        .iter()
+                        .map(|(name, _)| format!("Accompaniment {name}")),
+                )
+                .collect::<Vec<_>>();
+            let background = background.clone();
+            std::thread::Builder::new()
+                .name("stem-export".into())
+                .spawn(move || {
+                    let status = match audio::export_stems(&folder, font.as_ref(), timeline, &names)
+                    {
+                        Ok((path, count)) => {
+                            format!("Exported {count} stems to {}", path.display())
+                        }
+                        Err(error) => format!("Could not export stems: {error}"),
+                    };
+                    let _ = background.send(Background::Export(status));
+                    app::awake();
+                })?;
+            model.export_in_progress = true;
+            ui.status.set_label("Rendering WAV stems…");
         }
-        Action::Export => {
+        Action::BounceVstTrack => {
             if model.export_in_progress {
                 return Err("A WAV export is already running.".into());
             }
-            let font = Arc::clone(
+            let source = model.track;
+            let (midi, duration) = model.song.vst_track_midi(source)?;
+            let Some(plugin) =
+                dialog::input_default("Installed VST instrument file or bundle path", "")
+            else {
+                return Ok(true);
+            };
+            let plugin = PathBuf::from(plugin.trim().trim_matches('"'));
+            vst::validate_plugin(&plugin)?;
+            let Some(path) = browse_save("Save VST Track Bounce", "Wave audio\t*.wav", "wav")
+            else {
+                return Ok(true);
+            };
+            if path.canonicalize().ok().is_some_and(|target| {
                 model
-                    .font
-                    .as_ref()
-                    .ok_or("Load an SF2 SoundFont before exporting WAV.")?,
-            );
+                    .song
+                    .tracks
+                    .iter()
+                    .flat_map(|track| &track.clips)
+                    .any(|clip| clip.wave.path == target)
+            }) {
+                return Err(
+                    "Choose a different filename to preserve the project's source audio.".into(),
+                );
+            }
+            let background = background.clone();
+            std::thread::Builder::new()
+                .name("vst-track-bounce".into())
+                .spawn(move || {
+                    let render = || -> song::Result<Arc<wave::Wave>> {
+                        let temp = tempfile::tempdir()?;
+                        let input = temp.path().join("track.mid");
+                        std::fs::write(&input, midi)?;
+                        vst::render(&plugin, vst::Input::Instrument(&input, duration), &path)?;
+                        wave::Wave::open(&path)
+                    };
+                    let _ = background.send(Background::VstBounce {
+                        source,
+                        result: render().map_err(|error| error.to_string()),
+                    });
+                    app::awake();
+                })?;
+            model.playback = None;
+            model.export_in_progress = true;
+            model.vst_bounce_in_progress = true;
+            ui.status
+                .set_label("Rendering selected MIDI track through VST…");
+        }
+        Action::Export | Action::ExportVstEffect | Action::ExportVstInstrument => {
+            if model.export_in_progress {
+                return Err("A WAV export is already running.".into());
+            }
+            let plugin = if matches!(action, Action::Export) {
+                None
+            } else {
+                let Some(path) = dialog::input_default("Installed VST file or bundle path", "")
+                else {
+                    return Ok(true);
+                };
+                let path = PathBuf::from(path.trim().trim_matches('"'));
+                vst::validate_plugin(&path)?;
+                Some(path)
+            };
+            let instrument = matches!(action, Action::ExportVstInstrument);
+            let font = model.font.clone();
             if let Some(path) = browse_save("Export WAV", "Wave audio\t*.wav", "wav") {
+                if !path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+                {
+                    return Err("Use the .wav extension for audio export.".into());
+                }
+                if path.canonicalize().ok().is_some_and(|path| {
+                    model
+                        .song
+                        .tracks
+                        .iter()
+                        .flat_map(|track| &track.clips)
+                        .any(|clip| clip.wave.path == path)
+                }) {
+                    return Err("Choose a different filename to preserve the source audio.".into());
+                }
+                let midi = if instrument {
+                    let mut song = model.song.clone();
+                    if let Some(group) = song.accompaniment.take().filter(|group| group.enabled) {
+                        song.tracks.extend(group.tracks(&song));
+                    }
+                    let solo = song.tracks.iter().any(|track| track.solo);
+                    let keep = |track: &song::Track| {
+                        !track.mute && (!solo || track.solo) && !track.is_audio()
+                    };
+                    if !song
+                        .tracks
+                        .iter()
+                        .filter(|track| keep(track))
+                        .any(|track| !track.notes().is_empty())
+                    {
+                        return Err(
+                            "Add MIDI notes to an audible track before exporting a VST instrument."
+                                .into(),
+                        );
+                    }
+                    // Keep conductor metadata while silencing muted MIDI and audio tracks.
+                    for track in song.tracks.iter_mut().filter(|track| !keep(track)) {
+                        track.clear_midi();
+                        track.clips.clear();
+                        track.clear_end();
+                    }
+                    Some((song.encode()?, song.timeline().duration))
+                } else {
+                    None
+                };
                 let levels = Arc::new(model.effects.snapshot());
                 let mut timeline = model.song.timeline();
                 timeline.buses = timeline
@@ -1956,11 +3336,30 @@ fn apply(
                 std::thread::Builder::new()
                     .name("wav-export".into())
                     .spawn(move || {
-                        let status = match audio::export_wav(&path, &font, timeline, levels) {
+                        let render = || -> song::Result<()> {
+                            let Some(plugin) = plugin.as_deref() else {
+                                return audio::export_wav(&path, font.as_ref(), timeline, levels);
+                            };
+                            let temp = tempfile::tempdir()?;
+                            if let Some((midi, duration)) = midi {
+                                let source = temp.path().join("source.mid");
+                                std::fs::write(&source, midi)?;
+                                vst::render(
+                                    plugin,
+                                    vst::Input::Instrument(&source, duration),
+                                    &path,
+                                )
+                            } else {
+                                let source = temp.path().join("source.wav");
+                                audio::export_wav(&source, font.as_ref(), timeline, levels)?;
+                                vst::render(plugin, vst::Input::Effect(&source), &path)
+                            }
+                        };
+                        let status = match render() {
                             Ok(()) => format!("Exported {}", path.display()),
                             Err(error) => format!("Could not export WAV: {error}"),
                         };
-                        let _ = background.send(status);
+                        let _ = background.send(Background::Export(status));
                         app::awake();
                     })?;
                 model.export_in_progress = true;
@@ -1987,6 +3386,12 @@ fn apply(
             model.column = col;
             return apply(Action::Lane(index, false), ui, model, background);
         }
+        // A queued click may refer to a track removed by an earlier action in the batch.
+        Action::MixerValue(index, ..) | Action::Cell(index, _) | Action::Step(index, ..)
+            if index >= model.song.tracks.len() =>
+        {
+            return Ok(true);
+        }
         Action::Cell(index, 3) => {
             apply(Action::Lane(index, false), ui, model, background)?;
             return apply(Action::BrowsePresets, ui, model, background);
@@ -1995,6 +3400,9 @@ fn apply(
         | Action::Cell(index, col)
         | Action::Step(index, col, _) => {
             let track = &model.song.tracks[index];
+            if track.is_audio() && (2..=4).contains(&col) {
+                return Ok(true);
+            }
             model.column = col;
             let values = track_view::values(index, track);
             let input = if let Action::MixerValue(_, _, v) = action {
@@ -2039,7 +3447,18 @@ fn apply(
                 2 => track.set_channel(value - 1),
                 3 => track.set_setting(None, value),
                 4 => track.set_setting(Some(0), value),
+                5 if track.is_audio() => {
+                    let [bass, treble, ..] = track.bus.get();
+                    let bus = track.bus.snapshot();
+                    bus.set(bass as i8 - 12, treble as i8 - 12, value);
+                    track.bus = Arc::new(bus);
+                }
                 5 => track.set_setting(Some(7), value),
+                6 if track.is_audio() => {
+                    let bus = track.bus.snapshot();
+                    bus.set_pan(value);
+                    track.bus = Arc::new(bus);
+                }
                 6 => track.set_setting(Some(10), value),
                 7 => track.mute = !track.mute,
                 8 => track.solo = !track.solo,
@@ -2047,6 +3466,7 @@ fn apply(
             }
             let channel = track.channel;
             let messages = match col {
+                _ if track.is_audio() => Vec::new(),
                 3 => vec![mixer_message(index, channel, None, value)],
                 4 => vec![
                     mixer_message(index, channel, Some(0), value),
@@ -2057,11 +3477,25 @@ fn apply(
                 _ => Vec::new(),
             };
             if col != 1 {
-                live_edit(model, messages, matches!(col, 2 | 7 | 8));
+                if col == 2
+                    && model
+                        .song
+                        .accompaniment
+                        .as_ref()
+                        .is_some_and(|group| group.enabled)
+                {
+                    // The selected MIDI channel can change the generated stem layout.
+                    halt_playback(model);
+                } else {
+                    live_edit(model, messages, matches!(col, 2 | 7 | 8));
+                }
             }
             model.fit_pitch();
         }
         Action::BrowsePresets => {
+            if model.song.tracks[model.track].is_audio() {
+                return Err("Select a MIDI track to change its instrument.".into());
+            }
             if model.font.is_none() {
                 apply(Action::LoadFont, ui, model, background)?;
             }
@@ -2077,6 +3511,16 @@ fn apply(
                 }
                 ui.preset_window.show();
             }
+        }
+        Action::Rewind => {
+            model.playback = None;
+            model.cue = 0;
+            model.jump_cue = None;
+            model.playhead = 0;
+            model.view_beat = 0;
+            ui.last_stop = None;
+            ui.clock.set_label("00:00.0");
+            ui.status.set_label("Returned to beginning");
         }
         Action::TogglePlayback => {
             if let Some(playback) = model
@@ -2099,6 +3543,9 @@ fn apply(
             }
         }
         Action::Preset => {
+            if model.song.tracks[model.track].is_audio() {
+                return Err("Select a MIDI track to change its instrument.".into());
+            }
             if let Some(&(bank, program)) = ui
                 .presets
                 .get(ui.preset.value().saturating_sub(1) as usize)
@@ -2173,11 +3620,146 @@ fn apply(
             ) {
                 ui.set_font(model, &path)?;
                 ui.status.set_label("SoundFont loaded.");
+                // Loading a font selects software output; the piano follows it.
+                model.midi_out = None;
+                if ui.keyboard.connected() || model.midi_monitor.is_some() {
+                    ui.keyboard.disconnect();
+                    if let Err(error) = connect_piano(ui, model) {
+                        ui.keyboard.disconnect();
+                        ui.status
+                            .set_label(&format!("Virtual piano unavailable: {error}"));
+                    }
+                }
             }
+        }
+        Action::InputLatency => {
+            let Some(value) = dialog::input_default(
+                "Audio input latency compensation (milliseconds, 0–1000)",
+                &model.input_latency_ms.to_string(),
+            ) else {
+                return Ok(true);
+            };
+            let ms = value
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|ms| *ms <= 1000)
+                .ok_or("Enter a whole number of milliseconds from 0 to 1000.")?;
+            model.input_latency_ms = ms;
+            // IMPROVEMENT: remembered per input device across sessions.
+            let saved = match ui.audio_choice(model) {
+                Some((name, ordinal, _)) => model
+                    .settings
+                    .set(&audio_input::latency_key(&name, ordinal), &ms.to_string())
+                    .map_or_else(
+                        |error| format!(" (not saved: {error})"),
+                        |()| " for this input".into(),
+                    ),
+                None => String::new(),
+            };
+            ui.status.set_label(&format!(
+                "Audio takes will be shifted {ms} ms earlier{saved}."
+            ));
+        }
+        Action::PunchIn | Action::PunchOut => {
+            let at = model.playhead;
+            let bar = 4 * u64::from(model.song.ppq);
+            let setting_in = matches!(action, Action::PunchIn);
+            // A first edge alone spans one bar, ready to be adjusted.
+            let (punch_in, punch_out) = match (setting_in, model.punch) {
+                (true, Some((_, out))) => (at, out),
+                (false, Some((punch_in, _))) => (punch_in, at),
+                (true, None) => (at, at.saturating_add(bar)),
+                (false, None) => (at.saturating_sub(bar), at),
+            };
+            if punch_out <= punch_in {
+                return Err("Punch out must come after punch in.".into());
+            }
+            model.punch = Some((punch_in, punch_out));
+            ui.status.set_label(
+                "Punch range set · Track → Record into selected track replaces only this range",
+            );
+        }
+        Action::PunchClear => {
+            model.punch = None;
+            ui.status.set_label("Punch range cleared.");
+        }
+        Action::AudioInputChanged => {
+            ui.restart_meter(model)?;
+            if ui.audio_choice(model).is_some() {
+                ui.status.set_label(&format!(
+                    "Audio input ready · latency compensation {} ms",
+                    model.input_latency_ms
+                ));
+            }
+        }
+        Action::MeasureLatency => {
+            let (name, ordinal, routing) = ui
+                .audio_choice(model)
+                .ok_or("Choose an audio input to measure.")?;
+            model.playback = None;
+            model.input_meter = None;
+            let device = audio_input::find_input(&name, ordinal)?;
+            let output = ui
+                .audio_device
+                .value()
+                .checked_sub(1)
+                .and_then(|index| model.sound_devices.get(index as usize))
+                .map(|output| &output.device);
+            ui.status
+                .set_label("Measuring latency · listening for the test click…");
+            app::flush();
+            let measured = audio_input::measure_latency(&device.device, routing, output);
+            ui.restart_meter(model)?;
+            let ms = u32::try_from(measured?.div_ceil(1000))
+                .unwrap_or(1000)
+                .min(1000);
+            model.input_latency_ms = ms;
+            model
+                .settings
+                .set(&audio_input::latency_key(&name, ordinal), &ms.to_string())?;
+            ui.status.set_label(&format!(
+                "Measured {ms} ms round-trip latency; new audio takes are shifted to match."
+            ));
+        }
+        Action::CleanRecordings => {
+            let folder = audio_input::take_folder(model.path.as_deref());
+            let unused = unused_recordings(model, &folder);
+            if unused.is_empty() {
+                ui.status.set_label("No unused recordings to clean up.");
+                return Ok(true);
+            }
+            let bytes: u64 = unused.iter().map(|(_, size)| size).sum();
+            let question = format!(
+                "Delete {} unused audio take(s), {:.1} MB, from\n{}?\nTakes used by the project or its undo history are kept.",
+                unused.len(),
+                bytes as f64 / 1_048_576.0,
+                folder.display()
+            );
+            if dialog::choice2_default(&question, "Cancel", "Delete", "") != Some(1) {
+                return Ok(true);
+            }
+            let failed = unused
+                .iter()
+                .filter(|(path, _)| std::fs::remove_file(path).is_err())
+                .count();
+            ui.status.set_label(&if failed == 0 {
+                format!("Deleted {} unused recording(s).", unused.len())
+            } else {
+                format!(
+                    "Deleted {} recording(s); {failed} could not be removed.",
+                    unused.len() - failed
+                )
+            });
         }
         Action::Refresh => {
             model.playback = None;
+            // Reopen ports after a rescan: a replugged device needs a fresh connection.
+            ui.keyboard.disconnect();
+            model.midi_out = None;
+            model.midi_monitor = None;
             ui.refresh_outputs(model);
+            connect_midi_input(ui, model)?;
         }
         Action::Jump(direction) => {
             let duration = model.song.timeline().duration;
@@ -2267,8 +3849,10 @@ fn apply(
                 timeline.duration = tick_time(&clock, u64::from(model.song.ppq) * 16, u64::MAX);
             }
             rhythm::append(&mut timeline, &model.song, model.click);
-            if (timeline.packets.is_empty() && model.record_lead == 0) || timeline.duration == 0 {
-                return Err("Add notes to an audible track before playing.".into());
+            if (timeline.packets.is_empty() && timeline.clips.is_empty() && model.record_lead == 0)
+                || timeline.duration == 0
+            {
+                return Err("Add an audible audio clip or MIDI notes before playing.".into());
             }
             model.playback = None;
             model.tick_at_time = Box::new(model.song.tempo_clock());
@@ -2291,23 +3875,26 @@ fn apply(
                 );
             }
             let looping = ui.looping.value() && model.recording.is_none();
-            model.playback = Some(if ui.output.value() > 0 {
-                let port = model
-                    .outputs
-                    .get(ui.output.value() as usize - 1)
-                    .ok_or("Refresh MIDI outputs and choose a device.")?;
-                audio::Playback::hardware(port.port.clone(), timeline, looping)?
+            let midi = if ui.output.value() > 0 {
+                Some(midi_connection(model, ui.output.value() as usize - 1)?)
             } else {
-                let font = model
-                    .font
-                    .as_ref()
-                    .ok_or("Choose Load SF2 to load a SoundFont, or select a MIDI output.")?;
-                let index = ui.audio_device.value();
-                let device = if index > 0 {
-                    model.sound_devices.get((index - 1) as usize)
-                } else {
-                    None
-                };
+                None
+            };
+            let device = ui
+                .audio_device
+                .value()
+                .checked_sub(1)
+                .and_then(|index| model.sound_devices.get(index as usize));
+            model.playback = Some(if let Some(connection) = midi {
+                audio::Playback::hardware(
+                    connection,
+                    timeline,
+                    looping,
+                    device,
+                    model.effects.clone(),
+                )?
+            } else {
+                let font = model.font.as_ref();
                 audio::Playback::software(
                     font,
                     timeline,
@@ -2322,12 +3909,17 @@ fn apply(
         }
         Action::Record | Action::RecordSelected => {
             let into_track = matches!(action, Action::RecordSelected);
-            let port = ui
-                .midi_input
-                .value()
-                .checked_sub(1)
-                .and_then(|index| model.inputs.get(index as usize));
-            let target = into_track.then_some(model.track);
+            let audio_choice = ui.audio_choice(model);
+            let selected_audio = model.song.tracks[model.track].is_audio();
+            if into_track && selected_audio && audio_choice.is_none() {
+                return Err(
+                    "Choose an audio input to record into an audio track, or select a MIDI track."
+                        .into(),
+                );
+            }
+            // MIDI overdubs land on a selected MIDI track; audio on a selected audio track.
+            let target = (into_track && !selected_audio).then_some(model.track);
+            let audio_target = (into_track && selected_audio).then_some(model.track);
             let clock = model.song.tempo_clock();
             let duration = model.song.timeline().duration;
             let offset = if into_track {
@@ -2337,30 +3929,64 @@ fn apply(
             };
             let record_tick = clock(offset);
             let lead = model.song.beat_micros_at(record_tick) * u64::from(model.count_beats);
-            let recording = if let Some(port) = port {
-                recording::Recording::start(&port.port)?
-            } else {
+            let has_port = model.midi_monitor.is_some();
+            poll_midi_input(ui, model);
+            if !has_port && audio_choice.is_none() {
                 apply(Action::VirtualKeyboard, ui, model, background)?;
-                let (recording, capture) = recording::Recording::virtual_piano();
-                ui.keyboard.capture(Some(capture));
-                recording
+            }
+            let (recording, capture) = recording::Recording::virtual_piano();
+            let recorder = match &audio_choice {
+                Some((name, ordinal, routing)) => {
+                    // The take reopens the device, so release the level meter first.
+                    model.input_meter = None;
+                    let folder = audio_input::take_folder(model.path.as_deref());
+                    let started = audio_input::find_input(name, *ordinal).and_then(|device| {
+                        audio_input::AudioRecorder::start(
+                            &device.device,
+                            *routing,
+                            &folder,
+                            recording.origin(),
+                        )
+                    });
+                    match started {
+                        Ok(recorder) => Some(recorder),
+                        Err(error) => {
+                            let _ = ui.restart_meter(model);
+                            return Err(error);
+                        }
+                    }
+                }
+                None => None,
             };
+            let audio_only = !has_port && recorder.is_some();
+            if !audio_only {
+                ui.keyboard.capture(Some(capture));
+            }
+            model.audio_recorder = recorder;
+            model.record_audio_target = audio_target;
             model.playback = None;
             model.captured.clear();
             model.record_target = target;
             model.record_offset = offset;
             model.record_lead = lead;
+            // Punch applies only to overdubs into a track and only if the range is ahead of
+            // or around the start point; a new-take recording ignores it.
+            model.record_punch = model
+                .punch
+                .filter(|_| into_track)
+                .map(|(start, end)| {
+                    tick_time(&clock, start, u64::MAX)..tick_time(&clock, end, u64::MAX)
+                })
+                .filter(|range| range.start < range.end && range.end > offset);
             model.cue = clock(offset);
             model.jump_cue = Some(offset);
             model.playhead = model.cue;
             model.tick_at_time = Box::new(clock);
             model.recording = Some(recording);
-            if lead > 0
-                || ui.metronome.value()
-                || into_track
-                    && offset < duration
-                    && (model.font.is_some() || ui.output.value() > 0)
-            {
+            // A microphone take can use the arrangement as backing even on a new track.
+            let play_arrangement =
+                (into_track || model.audio_recorder.is_some()) && offset < duration;
+            if lead > 0 || ui.metronome.value() || play_arrangement {
                 // A failed backing output must not discard the recording.
                 if let Err(error) = apply(Action::RecordBacking, ui, model, background) {
                     model.record_lead = 0;
@@ -2369,10 +3995,11 @@ fn apply(
                     return Ok(true);
                 }
             }
-            ui.status.set_label(if into_track {
-                "Recording into selected track · Stop to keep the take"
-            } else {
-                "Recording new take · Stop to keep it"
+            ui.status.set_label(match (audio_only, into_track) {
+                (true, true) => "Recording audio into selected track · Stop to keep the take",
+                (true, false) => "Recording audio take · Stop to keep it",
+                (false, true) => "Recording into selected track · Stop to keep the take",
+                (false, false) => "Recording new take · Stop to keep it",
             });
         }
         Action::OutputChanged => {
@@ -2380,6 +4007,31 @@ fn apply(
                 ui.clock.set_label("00:00.0");
                 ui.status
                     .set_label("Playback stopped after changing the output.");
+            }
+            // Remember the choice for the next start; a failed save only loses the default.
+            let chosen = ui
+                .output
+                .value()
+                .checked_sub(1)
+                .and_then(|index| model.outputs.get(index as usize))
+                .map_or(String::new(), |output| output.name.clone());
+            if model.settings.get(OUTPUT_KEY) != Some(chosen.as_str()) {
+                if let Err(error) = model.settings.set(OUTPUT_KEY, &chosen) {
+                    eprintln!("Could not save the MIDI output choice: {error}");
+                }
+            }
+            if ui.output.value() == 0 && model.font.is_some() {
+                // Release the MIDI port so other programs can use it.
+                model.midi_out = None;
+            }
+            if ui.keyboard.connected() || model.midi_monitor.is_some() {
+                ui.keyboard.disconnect();
+                // Follow the new output; a failure leaves the piano silent, not the UI stuck.
+                if let Err(error) = connect_piano(ui, model) {
+                    ui.keyboard.disconnect();
+                    ui.status
+                        .set_label(&format!("Virtual piano unavailable: {error}"));
+                }
             }
         }
         Action::Stop => {
@@ -2400,11 +4052,25 @@ fn apply(
                 ui.last_stop = Some(now);
             }
             if let Some(recording) = model.recording.take() {
+                poll_midi_input(ui, model);
                 ui.keyboard.capture(None);
                 model.playback = None;
                 let (duration, mut events, dropped) =
                     recording.finish(std::mem::take(&mut model.captured));
-                let lead = std::mem::take(&mut model.record_lead);
+                // Controller messages lost before capture are also missing from the take.
+                let dropped = dropped + std::mem::take(&mut model.input_dropped);
+                // Controller callbacks and virtual keys share a take, but may reach the UI out of order.
+                events.sort_by_key(|event| event.0);
+                let lead = model.record_lead;
+                let audio = finish_audio_take(model);
+                model.record_lead = 0;
+                if let Err(error) = ui.restart_meter(model) {
+                    eprintln!("Audio input level unavailable: {error}");
+                }
+                let audio_status = match audio {
+                    Ok(status) => status,
+                    Err(error) => Some(format!("Audio take failed: {error}")),
+                };
                 let mut recorded_keys = [[0_u32; 128]; 16];
                 events.retain_mut(|(time, [status, key, velocity])| {
                     let Some(relative) = time.checked_sub(lead) else {
@@ -2425,11 +4091,30 @@ fn apply(
                     }
                     true
                 });
-                let duration = duration.saturating_sub(lead);
+                let mut duration = duration.saturating_sub(lead);
+                let punch = model.record_punch.take();
+                let mut punch_clear = None;
+                if let (Some(range), Some(target)) = (&punch, model.record_target) {
+                    // Only notes played inside the punch range replace the old part.
+                    events = punch::filter_midi(events, model.record_offset, range);
+                    duration = duration.min(range.end.saturating_sub(model.record_offset));
+                    if target < model.song.tracks.len() {
+                        let clock = model.song.tempo_clock();
+                        punch_clear = Some((target, clock(range.start)..clock(range.end)));
+                    }
+                }
                 if events.is_empty() {
-                    ui.status.set_label("The MIDI take was empty.");
+                    match &audio_status {
+                        Some(status) => ui.status.set_label(status),
+                        None => ui.status.set_label("The MIDI take was empty."),
+                    }
+                    model.record_target = None;
                 } else {
                     model.checkpoint();
+                    // One undo step: the old notes inside the range go with the new take.
+                    if let Some((target, range)) = punch_clear {
+                        model.song.tracks[target].clear_notes_in(range);
+                    }
                     model.track = model.song.add_recording(
                         duration,
                         events,
@@ -2439,12 +4124,14 @@ fn apply(
                     model.fit_pitch();
                     model.selected.clear();
                     model.view_beat = 0;
-                    if dropped == 0 {
-                        ui.status.set_label("MIDI take added.");
+                    let midi = if dropped == 0 {
+                        "MIDI take added.".to_string()
                     } else {
-                        ui.status.set_label(&format!(
-                            "Take added. Input queue overflow dropped {dropped} MIDI messages."
-                        ));
+                        format!("Take added. Input queue overflow dropped {dropped} MIDI messages.")
+                    };
+                    match &audio_status {
+                        Some(audio) => ui.status.set_label(&format!("{midi} {audio}")),
+                        None => ui.status.set_label(&midi),
                     }
                 }
                 ui.clock.set_label("00:00.0");
@@ -2456,13 +4143,371 @@ fn apply(
                 "Stopped"
             });
         }
+        Action::ToggleGhosts => model.ghost_notes = !model.ghost_notes,
+        Action::LinkAccompaniment => {
+            let notes = model.selected.clone();
+            let start = notes
+                .iter()
+                .map(|note| note.start)
+                .min()
+                .unwrap_or(model.playhead);
+            let end = notes
+                .iter()
+                .map(|note| note.end)
+                .max()
+                .unwrap_or_else(|| start.saturating_add(4 * Tick::from(model.song.ppq)));
+            let Some(input) = dialog::input_default(
+                "Progression range in ticks (start end)",
+                &format!("{start} {end}"),
+            ) else {
+                return Ok(true);
+            };
+            let bounds = input
+                .split_whitespace()
+                .map(str::parse::<Tick>)
+                .collect::<Result<Vec<_>, _>>()?;
+            let [start, end] = bounds.as_slice() else {
+                return Err("Enter a start tick and end tick.".into());
+            };
+            let mut group = model
+                .song
+                .accompaniment
+                .clone()
+                .unwrap_or_else(|| accompaniment::Group::new(*start, *end));
+            group.start = *start;
+            group.end = *end;
+            group.enabled = true;
+            if !group.valid(model.song.ppq) {
+                return Err("Choose an increasing range of up to 256 quarter-note beats.".into());
+            }
+            audible_accompaniment(&group, &model.song)?;
+            model.checkpoint();
+            model.song.accompaniment = Some(group);
+            ui.status
+                .set_label("Bass, pad, and arpeggio linked. Use Preview Together to listen.");
+        }
+        Action::ShapeAccompaniment(index) => {
+            let Some(mut group) = model.song.accompaniment.clone() else {
+                return Err("Link a progression first.".into());
+            };
+            let settings = group.parts[index]
+                .bytes()
+                .map(|value| value.to_string())
+                .join(" ");
+            let prompt = format!("{}: low/high MIDI pitch, notes per beat (0 = sustained; 1, 2, 4, 8), swing (0–50%), gate (1–100%), velocity (1–127)", accompaniment::ROLES[index].0);
+            let Some(input) = dialog::input_default(&prompt, &settings) else {
+                return Ok(true);
+            };
+            let values = input
+                .split_whitespace()
+                .map(str::parse::<u8>)
+                .collect::<Result<Vec<_>, _>>()?;
+            let Ok(settings) = values.try_into() else {
+                return Err("Enter six whole numbers.".into());
+            };
+            group.parts[index] =
+                accompaniment::Part::from_bytes(settings).ok_or("Invalid part settings.")?;
+            model.checkpoint();
+            model.song.accompaniment = Some(group);
+        }
+        Action::FollowAccompaniment => {
+            let enabled = !model
+                .song
+                .accompaniment
+                .as_ref()
+                .ok_or("Link a progression first.")?
+                .enabled;
+            model.checkpoint();
+            // FIX: no unwrap; the checked borrow above is re-checked after the checkpoint.
+            if let Some(group) = model.song.accompaniment.as_mut() {
+                group.enabled = enabled;
+            }
+            ui.status.set_label(if enabled {
+                "Accompaniment follows chords."
+            } else {
+                "Linked accompaniment muted."
+            });
+        }
+        Action::PreviewAccompaniment => {
+            let group = model
+                .song
+                .accompaniment
+                .as_ref()
+                .ok_or("Link a progression first.")?;
+            audible_accompaniment(group, &model.song)?;
+            if !group.enabled {
+                return Err("Turn Follow Chords on to preview the linked parts.".into());
+            }
+            let start = group.start;
+            model.playback = None;
+            model.cue = start;
+            model.playhead = start;
+            model.jump_cue = None;
+            return apply(Action::Play, ui, model, background);
+        }
+        Action::ConvertAccompaniment => {
+            let group = model
+                .song
+                .accompaniment
+                .as_ref()
+                .ok_or("Link a progression first.")?;
+            let tracks = audible_accompaniment(group, &model.song)?;
+            model.checkpoint();
+            model.song.accompaniment = None;
+            model.track = model.song.tracks.len();
+            model.song.tracks.extend(tracks);
+            model.selected.clear();
+            ui.status
+                .set_label("Accompaniment converted to editable MIDI tracks.");
+        }
+        Action::GenerateHarmony(style) => {
+            let track = &model.song.tracks[model.track];
+            if track.is_audio() || track.channel == 9 {
+                return Err("Select a melodic MIDI track.".into());
+            }
+            let start = model.playhead;
+            let ppq = u64::from(model.song.ppq);
+            let Some(options) = dialog::input_default(
+                "Enter beats, octave (C4 = middle C), inversion, velocity",
+                if style == 2 { "4 2 0 90" } else { "4 4 0 90" },
+            ) else {
+                return Ok(true);
+            };
+            let values = options
+                .split_whitespace()
+                .map(str::parse::<u8>)
+                .collect::<Result<Vec<_>, _>>()?;
+            let [beats @ 1..=64, octave @ 0..=8, inversion @ 0..=3, velocity @ 1..=127] =
+                values.as_slice()
+            else {
+                return Err(
+                    "Enter beats 1–64, octave 0–8, inversion 0–3, and velocity 1–127.".into(),
+                );
+            };
+            let stop = start.saturating_add(ppq * u64::from(*beats));
+            let mut tick = start;
+            let mut chord_step = 0;
+            let mut planned = Vec::new();
+            let existing = track.notes();
+            while tick < stop {
+                let index = model.chords.partition_point(|&(at, _)| at <= tick);
+                let boundary = model
+                    .chords
+                    .get(index)
+                    .map_or(stop, |&(at, _)| at.min(stop));
+                if let Some(chord) = index.checked_sub(1).and_then(|i| model.chords[i].1) {
+                    let keys = chord.pitches(
+                        *octave + 1,
+                        if style == 2 {
+                            0
+                        } else {
+                            usize::from(*inversion)
+                        },
+                    );
+                    if !keys.is_empty() {
+                        let end = if style == 1 {
+                            tick.saturating_add(model.step).min(boundary)
+                        } else {
+                            boundary
+                        };
+                        let notes = match style {
+                            0 => keys.as_slice(),
+                            1 => &keys[chord_step % keys.len()..][..1],
+                            _ => &keys[..1],
+                        };
+                        for &key in notes {
+                            if !existing.iter().any(|note| {
+                                note.channel == track.channel
+                                    && note.key == key
+                                    && note.start < end
+                                    && note.end > tick
+                            }) {
+                                planned.push((tick, end, key));
+                            }
+                        }
+                        chord_step = if end == boundary { 0 } else { chord_step + 1 };
+                        tick = end;
+                        continue;
+                    }
+                }
+                chord_step = 0;
+                tick = boundary;
+            }
+            if planned.is_empty() {
+                return Err("No detected chords with room for new notes in this range.".into());
+            }
+            if dialog::choice2_default(
+                &format!(
+                    "Insert {} editable MIDI notes on {}?",
+                    planned.len(),
+                    track.name()
+                ),
+                "Cancel",
+                "Insert",
+                "",
+            ) == Some(1)
+            {
+                model.checkpoint();
+                for (start, end, key) in planned {
+                    model.song.tracks[model.track].add_note(start, end, key, *velocity);
+                }
+                model.selected.clear();
+                model.fit_pitch();
+            }
+        }
+        Action::EditNoteAt(point) if !model.tracks_only => {
+            if let Some(note) = model.hit(point) {
+                model.selected = vec![note];
+                let default = format!(
+                    "{} {} {} {}",
+                    note.start,
+                    note.key,
+                    note.end.saturating_sub(note.start).max(1),
+                    note.velocity
+                );
+                if let Some(input) =
+                    dialog::input_default("Start tick, MIDI key, length, velocity", &default)
+                {
+                    let values = input
+                        .split_whitespace()
+                        .map(str::parse::<u64>)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let [start, key, length, velocity] = values.as_slice() else {
+                        return Err("Enter four whole numbers.".into());
+                    };
+                    if *start > i64::MAX as u64
+                        || *key > 127
+                        || !(1..=0x0fff_ffff).contains(length)
+                        || !(1..=127).contains(velocity)
+                    {
+                        return Err("Invalid note start, key, length, or velocity.".into());
+                    }
+                    piano::update(
+                        model,
+                        vec![note],
+                        vec![Note {
+                            start: *start,
+                            end: start + length,
+                            key: *key as u8,
+                            velocity: *velocity as u8,
+                            ..note
+                        }],
+                    )?;
+                }
+            }
+        }
+        Action::GroupVelocity => {
+            let notes = model.selected.clone();
+            if notes.is_empty() {
+                return Err("Select one or more notes first.".into());
+            }
+            if let Some(input) = dialog::input_default("Velocity (1–127)", "96") {
+                let velocity = input.trim().parse::<u8>()?;
+                if !(1..=127).contains(&velocity) {
+                    return Err("Velocity must be from 1 to 127.".into());
+                }
+                let changed = notes
+                    .iter()
+                    .map(|&note| Note { velocity, ..note })
+                    .collect();
+                piano::update(model, notes, changed)?;
+            }
+        }
+        Action::SavePattern => {
+            let mut notes = model.selected.clone();
+            let start = notes
+                .iter()
+                .map(|note| note.start)
+                .min()
+                .ok_or("Select notes to save as a pattern.")?;
+            if let Some(name) = dialog::input_default("Pattern name", "Pattern 1") {
+                let name = name.trim();
+                if name.is_empty() {
+                    return Err("Enter a pattern name.".into());
+                }
+                for note in &mut notes {
+                    note.start -= start;
+                    note.end -= start;
+                }
+                model.patterns.insert(
+                    name.into(),
+                    Pattern {
+                        ppq: model.song.ppq,
+                        notes,
+                    },
+                );
+                ui.status
+                    .set_label(&format!("Saved pattern ‘{name}’ for this session."));
+            }
+        }
+        Action::InsertPattern => {
+            if model.song.tracks[model.track].is_audio() {
+                return Err("Select a MIDI track.".into());
+            }
+            let names = model.patterns.keys().cloned().collect::<Vec<_>>();
+            let default = names.first().ok_or("Save a pattern first.")?;
+            if let Some(name) = dialog::input_default(
+                &format!("Available patterns: {}", names.join(", ")),
+                default,
+            ) {
+                let pattern = model
+                    .patterns
+                    .get(name.trim())
+                    .ok_or("Pattern not found.")?;
+                let scale = |tick: Tick| {
+                    let t = u128::from(tick) * u128::from(model.song.ppq) / u128::from(pattern.ppq);
+                    model
+                        .playhead
+                        .saturating_add(t.min(u128::from(Tick::MAX)) as Tick)
+                };
+                let notes = pattern
+                    .notes
+                    .iter()
+                    .map(|n| {
+                        let start = scale(n.start);
+                        (
+                            start,
+                            scale(n.end).max(start.saturating_add(1)),
+                            n.key,
+                            n.velocity,
+                        )
+                    })
+                    .collect();
+                insert_notes(model, notes)?;
+            }
+        }
+        Action::ProgramDrums => {
+            let track = &model.song.tracks[model.track];
+            if track.is_audio() || track.channel != 9 {
+                return Err("Select a percussion track on MIDI channel 10.".into());
+            }
+            if let Some(input) = dialog::input_default(
+                "Enter 16 steps for kick, snare and closed hat, separated by /. Use x for hit and . for rest.",
+                "x...x...x...x.../....x.......x.../x.x.x.x.x.x.x.x."
+            ) {
+                let rows = input.split('/').map(str::trim).collect::<Vec<_>>();
+                if rows.len() != 3 || rows.iter().any(|row| row.len() != 16 || !row.bytes().all(|b| matches!(b, b'x' | b'.'))) {
+                    return Err("Use three 16-step rows containing only x and .".into());
+                }
+                let ppq = u64::from(model.song.ppq);
+                let origin = model.playhead;
+                let mut notes = Vec::new();
+                for (key, row) in [36, 38, 42].into_iter().zip(rows) {
+                    for (index, _) in row.bytes().enumerate().filter(|&(_, hit)| hit == b'x') {
+                        let start = origin.saturating_add(index as u64 * ppq / 4);
+                        notes.push((start, start.saturating_add((ppq / 8).max(1)), key, if key == 42 { 78 } else { 105 }));
+                    }
+                }
+                insert_notes(model, notes)?;
+            }
+        }
         Action::RollTool(tool) => {
             model.roll_tool = tool;
-            model.pattern.clear();
+            model.pattern_preview.clear();
         }
         Action::PatternGrid(triplet) => {
             model.pattern_triplet = triplet;
-            model.pattern.clear();
+            model.pattern_preview.clear();
             ui.status.set_label(if triplet {
                 "Pattern rhythm: triplet"
             } else {
@@ -2471,7 +4516,7 @@ fn apply(
         }
         Action::PatternSpread(spread) => {
             model.pattern_spread = spread;
-            model.pattern.clear();
+            model.pattern_preview.clear();
             ui.status.set_label(if spread {
                 "Voicing: octave spread"
             } else {
@@ -2480,35 +4525,48 @@ fn apply(
         }
         Action::ChooseLane(lane) => model.edit_lane = lane,
         Action::CancelPattern => {
-            model.pattern.clear();
-            ui.status.set_label("Pattern preview discarded.");
+            if !model.pattern_preview.is_empty() {
+                model.pattern_preview.clear();
+                ui.status.set_label("Pattern preview discarded.");
+            }
         }
         Action::CommitPattern if !model.tracks_only => {
-            if !model.pattern.is_empty() {
-                let notes = model.pattern.clone();
-                piano::add(model, notes)?;
+            if !model.pattern_preview.is_empty() {
+                let notes = std::mem::take(&mut model.pattern_preview);
+                // A failed commit (overlap) keeps the preview so it can be adjusted.
+                if let Err(error) = piano::add(model, notes.clone()) {
+                    model.pattern_preview = notes;
+                    return Err(error);
+                }
                 ui.status.set_label("Pattern added.");
             }
         }
-        Action::PaintLane(track, lane, from, to) if !model.tracks_only && track == model.track => {
+        Action::PaintLane(track, lane, from, to)
+            if !model.tracks_only
+                && track == model.track
+                && !model.song.tracks[model.track].is_audio() =>
+        {
             piano::paint_lane(model, lane, from, to)?;
         }
         Action::CommitPattern | Action::PaintLane(..) => {}
         Action::RollGesture(gesture, end, velocity_delta) => {
+            if model.song.tracks[model.track].is_audio() {
+                return Err("Select a MIDI track to edit notes.".into());
+            }
             let length = division(model.song.ppq, ui.length.value());
             let velocity = number_value(&ui.velocity, 1, 127).unwrap_or(96) as u8;
             piano::gesture(model, gesture, end, velocity_delta, length, velocity)?;
-            if !model.pattern.is_empty() {
+            if !model.pattern_preview.is_empty() {
                 ui.status
-                    .set_label("Pattern preview · Commit pattern to add it.");
+                    .set_label("Pattern preview · Commit pattern to add it, Esc to discard.");
             }
         }
-        Action::EraseNote(point) => {
+        Action::EraseNote(point) if !model.tracks_only => {
             if let Some(note) = model.hit(point) {
                 piano::remove(model, &[note]);
             }
         }
-        Action::SelectNotes if !model.tracks_only => model.selected.clone_from(&model.notes),
+        Action::SelectAllNotes if !model.tracks_only => model.selected.clone_from(&model.notes),
         Action::CopyNotes | Action::CutNotes if !model.tracks_only => {
             if !model.selected.is_empty() {
                 model.note_clipboard.clone_from(&model.selected);
@@ -2518,6 +4576,9 @@ fn apply(
             }
         }
         Action::PasteNotes | Action::DuplicateNotes if !model.tracks_only => {
+            if model.song.tracks[model.track].is_audio() {
+                return Err("Select a MIDI track to paste notes.".into());
+            }
             let (notes, tick) = if matches!(action, Action::DuplicateNotes) {
                 let notes = model.selected.clone();
                 let tick = notes.iter().map(|note| note.end).max().unwrap_or(0);
@@ -2555,6 +4616,7 @@ fn apply(
                 let velocity = number_value(&ui.velocity, 1, 127)
                     .ok_or("Velocity must be between 1 and 127.")?
                     as u8;
+                // The first selected note is the reference; the group moves by the same deltas.
                 let timing_delta = i128::from(start) - i128::from(anchor.start);
                 let length_delta = i128::from(duration) - i128::from(anchor.end - anchor.start);
                 let key_delta = i16::from(key) - i16::from(anchor.key);
@@ -2590,7 +4652,9 @@ fn apply(
         Action::DeleteNote if !model.tracks_only => {
             piano::remove(model, &model.selected.clone());
         }
-        Action::SelectNotes
+        Action::EditNoteAt(_)
+        | Action::EraseNote(_)
+        | Action::SelectAllNotes
         | Action::CopyNotes
         | Action::CutNotes
         | Action::PasteNotes
@@ -2602,12 +4666,50 @@ fn apply(
     Ok(true)
 }
 
+fn audible_accompaniment(
+    group: &accompaniment::Group,
+    song: &Song,
+) -> song::Result<Vec<song::Track>> {
+    let tracks = group.tracks(song);
+    if tracks.is_empty() {
+        return Err("Accompaniment needs three unused melodic MIDI channels.".into());
+    }
+    if tracks.iter().all(|track| track.notes().is_empty()) {
+        return Err("No chord tones fit these settings in the selected range.".into());
+    }
+    Ok(tracks)
+}
+
+fn notes_overlap(a: &Note, b: &Note) -> bool {
+    a.channel == b.channel && a.key == b.key && a.start < b.end && b.start < a.end
+}
+
+fn insert_notes(model: &mut Model, notes: Vec<(Tick, Tick, u8, u8)>) -> song::Result<()> {
+    let mut planned = model.song.tracks[model.track].clone();
+    let mut existing = planned.notes();
+    for (start, end, key, velocity) in notes {
+        if start >= end {
+            return Err("The pattern extends beyond the timeline.".into());
+        }
+        let note = planned.add_note(start, end, key, velocity);
+        if existing.iter().any(|other| notes_overlap(&note, other)) {
+            return Err("The pattern would overlap notes of the same pitch and channel.".into());
+        }
+        existing.push(note);
+    }
+    model.checkpoint();
+    model.song.tracks[model.track] = planned;
+    model.selected.clear();
+    Ok(())
+}
+
 struct SpaceShortcut {
     window: usize,
     text_fields: [usize; 7],
     docked_piano: Box<dyn Fn(Event, bool) -> bool>,
     sender: app::Sender<Action>,
     held: bool,
+    last_tap: Option<std::time::Instant>,
 }
 
 thread_local! {
@@ -2631,6 +4733,7 @@ fn install_space_shortcut(ui: &Ui, sender: app::Sender<Action>) {
             sender,
             docked_piano: Box::new(ui.keyboard.docked_keys()),
             held: false,
+            last_tap: None,
         });
     });
     // Intercept transport Space before FLTK sends it to the focused button.
@@ -2650,6 +4753,7 @@ fn install_space_shortcut(ui: &Ui, sender: app::Sender<Action>) {
                 }
                 if event == Event::Unfocus {
                     shortcut.held = false;
+                    shortcut.last_tap = None;
                 }
                 let modifiers = app::event_state();
                 if event == Event::KeyDown
@@ -2681,7 +4785,17 @@ fn install_space_shortcut(ui: &Ui, sender: app::Sender<Action>) {
                 }
                 if !shortcut.held {
                     shortcut.held = true;
-                    shortcut.sender.send(Action::TogglePlayback);
+                    let now = std::time::Instant::now();
+                    let double_tap = shortcut
+                        .last_tap
+                        .take()
+                        .is_some_and(|last| now.duration_since(last).as_millis() <= 400);
+                    if double_tap {
+                        shortcut.sender.send(Action::Rewind);
+                    } else {
+                        shortcut.last_tap = Some(now);
+                        shortcut.sender.send(Action::TogglePlayback);
+                    }
                 }
                 true
             });
@@ -2711,8 +4825,7 @@ fn main() {
         let mut model = model.borrow_mut();
         if let Some(path) = arguments.first().map(PathBuf::from) {
             match model.open(path) {
-                Ok(true) => ui.status.set_label(RIFF_IMPORT_STATUS),
-                Ok(false) => {}
+                Ok(status) => ui.status.set_label(&status),
                 Err(error) => ui.status.set_label(&format!("Couldn't open MIDI: {error}")),
             }
         }
@@ -2723,12 +4836,22 @@ fn main() {
                     .set_label(&format!("Could not load default SoundFont: {error}"));
             }
         }
+        // After the SoundFont: loading one resets the selector to software output.
+        startup_output(&mut ui, &mut model);
+        startup_midi_input(&mut ui, &mut model);
         ui.sync(&mut model);
     }
     install_space_shortcut(&ui, send);
     ui.win.show();
     while ui.win.shown() {
-        let _ = app::wait_for(0.05);
+        // Live controller play no longer waits on this loop; 20 ms only paces capture
+        // draining, which keeps each message's own driver timestamp.
+        let interval = if model.borrow().midi_monitor.is_some() {
+            0.02
+        } else {
+            0.05
+        };
+        let _ = app::wait_for(interval);
         while let Some(action) = receive.recv() {
             // Native dialogs can dispatch window events. Grid drawing uses try_borrow while an action runs.
             let mut model = model.borrow_mut();
@@ -2752,14 +4875,61 @@ fn main() {
             }
         }
         let mut model = model.borrow_mut();
+        poll_midi_input(&ui, &mut model);
+        if watch_midi_input(&mut ui, &mut model) {
+            ui.sync(&mut model);
+        }
+        if model.recording.is_none() && model.input_dropped > 0 {
+            let dropped = std::mem::take(&mut model.input_dropped);
+            ui.status.set_label(&format!(
+                "{dropped} MIDI controller messages arrived faster than the display could follow; live play was unaffected."
+            ));
+        }
         while let Ok(message) = messages.try_recv() {
             model.export_in_progress = false;
-            ui.status.set_label(&message);
+            match message {
+                Background::Export(status) => ui.status.set_label(&status),
+                Background::VstBounce { source, result } => {
+                    model.vst_bounce_in_progress = false;
+                    match result {
+                        Ok(wave) => {
+                            model.checkpoint();
+                            let name = model.song.tracks[source].name();
+                            let solo = model.song.tracks[source].solo;
+                            model.song.tracks[source].mute = true;
+                            model.song.tracks[source].solo = false;
+                            model.song.add_track();
+                            let index = model.song.tracks.len() - 1;
+                            let target = &mut model.song.tracks[index];
+                            target.rename(&format!("{name} · VST bounce"));
+                            target.solo = solo;
+                            target.clips.push(wave::Clip::new(0, wave));
+                            model.track = index;
+                            model.selected.clear();
+                            model.track_view = true;
+                            model.mixer = false;
+                            model.track_scroll = index;
+                            ui.sync(&mut model);
+                            ui.status.set_label(
+                                "VST audio added. The original MIDI track is muted and editable.",
+                            );
+                        }
+                        Err(error) => ui.status.set_label(&format!("VST bounce failed: {error}")),
+                    }
+                }
+            }
         }
-        let refresh_meters =
-            model.mixer && model.playback.as_ref().is_some_and(|p| p.is_software());
+        let refresh_meters = model.mixer
+            && model
+                .playback
+                .as_ref()
+                .is_some_and(audio::Playback::has_audio_output);
         if model.recording.is_some() {
             let model = &mut *model;
+            if let Some(recorder) = &model.audio_recorder {
+                // The bar also runs during the count-in, before any take audio is kept.
+                ui.show_level(recorder.peek_peak());
+            }
             if let Some(recording) = &model.recording {
                 recording.drain(&mut model.captured);
                 let recorded = recording.elapsed();
@@ -2768,6 +4938,21 @@ fn main() {
                     let interval = model.record_lead / u64::from(model.count_beats);
                     ui.status
                         .set_label(&format!("Count-in · {}", remaining.div_ceil(interval)));
+                } else if let Some(recorder) = model
+                    .audio_recorder
+                    .as_ref()
+                    // FIX: keep a backing-audio failure visible instead of overwriting it.
+                    .filter(|_| !ui.status.label().starts_with("Recording without backing"))
+                {
+                    // Show the input peak so levels can be set while recording.
+                    let peak = recorder.take_peak();
+                    let label = format!(
+                        "Recording audio · input {} · Stop to keep the take",
+                        audio_input::dbfs(peak)
+                    );
+                    if ui.status.label() != label {
+                        ui.status.set_label(&label);
+                    }
                 } else if ui.status.label().starts_with("Count-in ·") {
                     ui.status.set_label("Recording · Stop to keep the take");
                 }
@@ -2800,7 +4985,7 @@ fn main() {
             if ui.clock.label() != label {
                 ui.clock.set_label(&label);
             }
-            if let Ok(error) = playback.errors.try_recv() {
+            if let Some(error) = playback.take_error() {
                 model.playback = None;
                 ui.status.set_label(&error);
             } else if playback.progress.done.load(Ordering::Relaxed) {
@@ -2812,6 +4997,11 @@ fn main() {
         // Keep the meters live during recording and during the synth's release tail.
         if refresh_meters {
             ui.arrangement.redraw();
+        }
+        if model.recording.is_none() {
+            if let Some(meter) = &model.input_meter {
+                ui.show_level(meter.take_peak());
+            }
         }
         ui.update_music_display(&model);
     }
@@ -2835,14 +5025,63 @@ fn default_soundfont() -> Option<PathBuf> {
 fn run_command(arguments: &[OsString]) -> song::Result<()> {
     match arguments {
         [command] if command == "--help" => {
-            println!("nu-digi-orch [INPUT.mid]\nnu-digi-orch --demo-midi OUTPUT.mid\nnu-digi-orch --render INPUT.mid FONT.sf2 OUTPUT.wav");
+            println!("Nu Digi Orch {}\nnu-digi-orch [INPUT.mid]\nnu-digi-orch --demo-midi OUTPUT.mid\nnu-digi-orch --render INPUT.mid|INPUT.nds FONT.sf2|- OUTPUT.wav\nnu-digi-orch --vst-effect INPUT.wav PLUGIN OUTPUT.wav\nnu-digi-orch --vst-instrument INPUT.mid PLUGIN OUTPUT.wav", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         [command, output] if command == "--demo-midi" => Song::demo().save(Path::new(output)),
+        [command, source, plugin, output] if command == "--vst-effect" => vst::render(
+            Path::new(plugin),
+            vst::Input::Effect(Path::new(source)),
+            Path::new(output),
+        ),
+        [command, source, plugin, output] if command == "--vst-instrument" => {
+            let source = Path::new(source);
+            if !source.extension().is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("mid") || extension.eq_ignore_ascii_case("midi")
+            }) {
+                return Err("Choose a standard .mid or .midi input for a VST instrument.".into());
+            }
+            let song = Song::open(source)?;
+            if !song.tracks.iter().any(|track| !track.notes().is_empty()) {
+                return Err("The MIDI file has no notes to render.".into());
+            }
+            vst::render(
+                Path::new(plugin),
+                vst::Input::Instrument(source, song.timeline().duration),
+                Path::new(output),
+            )
+        }
         [command, input, font, output] if command == "--render" => {
-            let song = Song::open(Path::new(input))?;
-            let font = audio::load_font(Path::new(font))?;
-            audio::export_wav(Path::new(output), &font, song.timeline(), Arc::default())
+            let input = Path::new(input);
+            let output = Path::new(output);
+            let song = if project::is_project(input) {
+                project::open(input)?
+            } else {
+                Song::open(input)?
+            };
+            if !output
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+            {
+                return Err("Use the .wav extension for audio export.".into());
+            }
+            if let Ok(target) = output.canonicalize() {
+                // Check all references, including clips on muted tracks.
+                let source_audio = song
+                    .tracks
+                    .iter()
+                    .flat_map(|track| &track.clips)
+                    .any(|clip| clip.wave.path == target);
+                if source_audio || input.canonicalize()? == target {
+                    return Err("Choose an output path different from the source files.".into());
+                }
+            }
+            let font = (font != "-")
+                .then(|| audio::load_font(Path::new(font)))
+                .transpose()?;
+            // Match GUI export, including the saved track mixer settings.
+            let timeline = song.timeline();
+            audio::export_wav(output, font.as_ref(), timeline, Arc::default())
         }
         _ => Err("Invalid command. Run with --help for usage.".into()),
     }

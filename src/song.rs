@@ -60,6 +60,7 @@ impl Event {
 
 #[derive(Clone, Default)]
 pub struct Track {
+    pub clips: Vec<crate::wave::Clip>,
     pub bus: std::sync::Arc<crate::bus::Bus>,
     events: Vec<(Tick, Event)>,
     end: Tick,
@@ -70,6 +71,7 @@ pub struct Track {
 }
 #[derive(Clone)]
 pub struct Song {
+    pub accompaniment: Option<crate::accompaniment::Group>,
     pub transposed: i32,
     pub ppq: u16,
     pub tracks: Vec<Track>,
@@ -94,6 +96,8 @@ pub struct Packet {
     pub len: usize,
 }
 pub struct Timeline {
+    pub clips: Vec<crate::wave::PlaybackClip>,
+    pub audio_tracks: Vec<usize>,
     pub instrument_tracks: Vec<usize>,
     pub buses: Vec<std::sync::Arc<crate::bus::Bus>>,
     pub packets: Vec<Packet>,
@@ -101,6 +105,17 @@ pub struct Timeline {
 }
 
 impl Timeline {
+    pub fn wave_only(&self) -> Self {
+        Self {
+            audio_tracks: self.audio_tracks.clone(),
+            clips: self.clips.clone(),
+            instrument_tracks: Vec::new(),
+            buses: self.buses.clone(),
+            packets: Vec::new(),
+            duration: self.duration,
+        }
+    }
+
     pub fn seek(&mut self, offset: u64) {
         // Clamp a stale cue after edits shorten the arrangement.
         let offset = offset.min(self.duration);
@@ -118,14 +133,17 @@ impl Timeline {
             let channel = usize::from(status & 15);
             match status & 0xf0 {
                 0x80 | 0x90 if status & 0xf0 == 0x80 || value == 0 => {
-                    if let Some(active) = notes.get_mut(&(event.track, channel, key)) {
-                        active.pop_front();
+                    if let Some(held) = notes.get_mut(&(event.track, channel, key)) {
+                        held.pop_front();
                     }
                 }
-                0x90 => notes
-                    .entry((event.track, channel, key))
-                    .or_default()
-                    .push_back(value),
+                0x90 => {
+                    // Match the note editor's FIFO pairing for overlapping retriggers.
+                    notes
+                        .entry((event.track, channel, key))
+                        .or_default()
+                        .push_back(value);
+                }
                 _ => {
                     if status & 0xf0 == 0xb0 && matches!(key, 120 | 123) {
                         notes.retain(|(_, ch, _), _| *ch != channel);
@@ -135,8 +153,9 @@ impl Timeline {
                 }
             }
         }
-        // Pair releases in FIFO order, just like Track::notes. Cue-time releases
-        // for pre-cue attacks must precede the reconstructed voices.
+        // Pair cue-time releases FIFO, like Track::notes: a release at the cue for a
+        // pre-cue attack must precede the reconstructed voices, or it would cut a
+        // retrigger of the same pitch (and a note that ends at the cue must not sound).
         let boundary = self
             .packets
             .partition_point(|packet| packet.micros == offset);
@@ -155,8 +174,8 @@ impl Timeline {
                 at_cue.push(packet);
             }
         }
-        for ((track, channel, key), active) in notes {
-            for velocity in active {
+        for ((track, channel, key), held) in notes {
+            for velocity in held {
                 events.push(Packet {
                     track,
                     micros: 0,
@@ -171,6 +190,9 @@ impl Timeline {
         }
         events.append(&mut self.packets);
         self.packets = events;
+        for clip in &mut self.clips {
+            clip.micros -= i128::from(offset);
+        }
         self.duration -= offset;
     }
 }
@@ -192,6 +214,15 @@ fn setting_value(message: MidiMessage, cc: Option<u8>) -> Option<u8> {
 }
 
 impl Track {
+    pub fn is_audio(&self) -> bool {
+        !self.clips.is_empty()
+    }
+
+    pub fn set_end(&mut self, tick: Tick) {
+        // A conductor track can carry the planned duration past the last sounding note.
+        self.end = self.end.max(tick);
+    }
+
     pub fn name(&self) -> String {
         self.events
             .iter()
@@ -281,36 +312,9 @@ impl Track {
         note
     }
 
-    pub fn change_note(&mut self, note: Note) {
-        self.events[note.on] = (
-            note.start,
-            Event::Midi(
-                note.channel,
-                MidiMessage::NoteOn {
-                    key: note.key.into(),
-                    vel: note.velocity.into(),
-                },
-            ),
-        );
-        let release = match self.events[note.off].1 {
-            Event::Midi(_, MidiMessage::NoteOff { vel, .. }) => vel,
-            _ => 0.into(),
-        };
-        self.events[note.off] = (
-            note.end,
-            Event::Midi(
-                note.channel,
-                MidiMessage::NoteOff {
-                    key: note.key.into(),
-                    vel: release,
-                },
-            ),
-        );
-    }
-
+    /// Moving or pasting can put a new attack before the previous release at the
+    /// same tick; a note-off there would cut the new attack, so swap the two events.
     pub fn order_retriggers(&mut self, edited: &mut [Note]) {
-        // Moving or pasting can put a new attack before the previous release at
-        // the same tick. A MIDI note-off at that point would cut the new attack.
         let notes = self.notes();
         let releases: HashMap<_, _> = notes
             .iter()
@@ -338,6 +342,7 @@ impl Track {
         }
     }
 
+    /// Controller values drawn in the piano-roll automation lane (track channel only).
     pub fn controller_points(&self, cc: u8) -> impl Iterator<Item = (Tick, u8)> + '_ {
         self.events
             .iter()
@@ -351,23 +356,28 @@ impl Track {
             })
     }
 
+    /// Replace the controller values at the painted ticks. Painted events go first
+    /// so that, after the stable tick sort, automation precedes a same-tick attack.
     pub fn paint_controller(&mut self, cc: u8, points: &[(Tick, u8)]) {
-        let replacements: std::collections::HashSet<_> = points.iter().map(|p| p.0).collect();
-        self.events.retain(|(tick, event)| !matches!(
-            event, Event::Midi(channel, MidiMessage::Controller { controller, .. })
-            if *channel == self.channel && controller.as_int() == cc && replacements.contains(tick)
-        ));
-        // At a shared tick, apply the drawn automation before the note attack.
+        let replaced: std::collections::HashSet<_> = points.iter().map(|p| p.0).collect();
+        let channel = self.channel;
+        self.events.retain(|(tick, event)| {
+            !matches!(
+                event,
+                Event::Midi(ch, MidiMessage::Controller { controller, .. })
+                    if *ch == channel && controller.as_int() == cc && replaced.contains(tick)
+            )
+        });
         let mut painted: Vec<_> = points
             .iter()
             .map(|&(tick, value)| {
                 (
                     tick,
                     Event::Midi(
-                        self.channel,
+                        channel,
                         MidiMessage::Controller {
-                            controller: cc.into(),
-                            value: value.into(),
+                            controller: cc.min(127).into(),
+                            value: value.min(127).into(),
                         },
                     ),
                 )
@@ -375,17 +385,82 @@ impl Track {
             .collect();
         painted.append(&mut self.events);
         self.events = painted;
+        // Keep events in tick order; other editors rely on it (stable, so ties keep order).
+        self.events.sort_by_key(|&(tick, _)| tick);
+    }
+
+    pub fn change_note(&mut self, note: Note) {
+        self.events[note.on] = (
+            note.start,
+            Event::Midi(
+                note.channel,
+                MidiMessage::NoteOn {
+                    key: note.key.into(),
+                    vel: note.velocity.into(),
+                },
+            ),
+        );
+        let release = match self.events[note.off].1 {
+            Event::Midi(_, MidiMessage::NoteOff { vel, .. }) => vel,
+            _ => 0.into(),
+        };
+        self.events[note.off] = (
+            note.end,
+            Event::Midi(
+                note.channel,
+                MidiMessage::NoteOff {
+                    key: note.key.into(),
+                    vel: release,
+                },
+            ),
+        );
     }
 
     pub fn delete_notes(&mut self, notes: &[Note]) {
-        let removed: std::collections::HashSet<_> =
-            notes.iter().flat_map(|n| [n.on, n.off]).collect();
+        let events: std::collections::HashSet<_> =
+            notes.iter().flat_map(|note| [note.on, note.off]).collect();
         let mut index = 0;
         self.events.retain(|_| {
-            let keep = !removed.contains(&index);
+            let keep = !events.contains(&index);
             index += 1;
             keep
         });
+    }
+
+    /// Punch-in: removes notes that start inside `range` and cuts notes still sounding
+    /// at its start, so a punched take replaces exactly that stretch of the part.
+    pub fn clear_notes_in(&mut self, range: std::ops::Range<Tick>) {
+        let notes = self.notes();
+        let mut removed = Vec::new();
+        for note in notes {
+            if range.contains(&note.start) {
+                removed.push(note);
+            } else if note.start < range.start && note.end > range.start {
+                self.events[note.off].0 = range.start;
+            }
+        }
+        // Indexes stay valid until the delete; the stable sort then restores tick order.
+        self.delete_notes(&removed);
+        self.events.sort_by_key(|&(tick, _)| tick);
+    }
+
+    pub fn clear_end(&mut self) {
+        self.end = 0;
+    }
+
+    pub fn clear_midi(&mut self) {
+        self.events.retain(|(_, event)| {
+            !matches!(
+                event,
+                Event::Midi(..) | Event::SysEx(..) | Event::Escape(..)
+            )
+        });
+    }
+
+    pub fn uses_channel(&self, channel: u8) -> bool {
+        self.events
+            .iter()
+            .any(|(_, event)| matches!(event, Event::Midi(ch, _) if *ch == channel))
     }
 
     pub fn set_channel(&mut self, channel: u8) {
@@ -434,10 +509,36 @@ impl Track {
             .max()
     }
 
-    fn has_note_on(&self) -> bool {
-        self.events.iter().any(|(_, event)| {
-            matches!(event, Event::Midi(_, MidiMessage::NoteOn { vel, .. }) if vel.as_int() > 0)
-        })
+    /// A Voyetra sequencer-specific track setting (`FF 7F 04 03 00 key value`) at tick 0.
+    pub fn orc_setting(&self, key: u8) -> Option<u8> {
+        self.events
+            .iter()
+            .rev()
+            .find_map(|(tick, event)| match event {
+                Event::Text(0x7f, bytes) if *tick == 0 => match bytes.as_slice() {
+                    [0x03, 0x00, k, value] if *k == key => Some(*value),
+                    _ => None,
+                },
+                _ => None,
+            })
+    }
+
+    /// Replaces a Voyetra track setting at tick 0 (`FF 7F 03 00 key value…`).
+    /// Settings set later are written first, so call in reverse of the desired order.
+    pub fn set_orc_setting(&mut self, key: u8, value: &[u8]) {
+        self.events.retain(|(tick, event)| {
+            !(*tick == 0
+                && matches!(event, Event::Text(0x7f, bytes) if bytes.starts_with(&[0x03, 0x00, key])))
+        });
+        let mut bytes = Vec::with_capacity(3 + value.len());
+        bytes.extend_from_slice(&[0x03, 0x00, key]);
+        bytes.extend_from_slice(value);
+        self.events.insert(0, (0, Event::Text(0x7f, bytes)));
+    }
+
+    /// Digital Orchestrator marks its digital-audio lanes with setting 0x14 = 1.
+    pub fn is_orc_audio_lane(&self) -> bool {
+        !self.has_midi() && self.orc_setting(0x14) == Some(1)
     }
 
     pub fn has_midi(&self) -> bool {
@@ -447,6 +548,13 @@ impl Track {
     }
 
     pub fn setting(&self, cc: Option<u8>) -> u8 {
+        if self.is_audio() {
+            return match cc {
+                Some(7) => self.bus.get()[2],
+                Some(10) => self.bus.get()[3],
+                _ => 0,
+            };
+        }
         self.setting_event(cc)
             .map(|(_, _, value)| value)
             .or_else(|| {
@@ -497,6 +605,7 @@ impl Track {
 impl Song {
     pub fn new() -> Self {
         let mut song = Self {
+            accompaniment: None,
             transposed: 0,
             ppq: 480,
             tracks: Vec::new(),
@@ -656,8 +765,39 @@ impl Song {
             .map_or(500_000, |entry| entry.1)
     }
 
+    pub fn snap_audio(&self, tick: Tick, bar: bool) -> Tick {
+        let mut meter = (0, 4, 2);
+        let mut next = Tick::MAX;
+        for (position, event) in self.tracks.iter().flat_map(|track| &track.events) {
+            if let Event::Meta(MetaMessage::TimeSignature(count, denominator, ..)) = event {
+                if *count == 0 {
+                    continue;
+                }
+                if *position <= tick && *position >= meter.0 {
+                    meter = (*position, *count, *denominator);
+                } else if *position > tick {
+                    next = next.min(*position);
+                }
+            }
+        }
+        let (origin, count, denominator) = meter;
+        let units = if bar { u64::from(count) } else { 1 };
+        let step = (4 * u64::from(self.ppq) * units)
+            .checked_shr(u32::from(denominator))
+            .unwrap_or(0)
+            .max(1);
+        let floor = tick - (tick - origin) % step;
+        let ceiling = floor.saturating_add(step).min(next);
+        if tick - floor < ceiling - tick {
+            floor
+        } else {
+            ceiling
+        }
+    }
+
     pub fn end_tick(&self) -> Tick {
-        self.tracks
+        let midi_end = self
+            .tracks
             .iter()
             .map(|track| {
                 track
@@ -669,7 +809,17 @@ impl Song {
                     .max(track.end)
             })
             .max()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        let clock = self.tempo_clock();
+        self.tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .map(|clip| {
+                let end =
+                    super::tick_time(&clock, clip.start, u64::MAX).saturating_add(clip.length());
+                clock(end).saturating_add(1)
+            })
+            .fold(midi_end, Tick::max)
     }
 
     pub fn key_map(&self) -> Vec<(Tick, (i8, bool))> {
@@ -767,6 +917,52 @@ impl Song {
         }
     }
 
+    /// Makes track 0 a note-free conductor, as Digital Orchestrator expects, and gives it
+    /// the conductor settings every known ORC carries. Used on an export copy only.
+    pub fn orc_conductor(&mut self) {
+        if self.tracks.first().is_none_or(Track::has_midi) {
+            let mut conductor = Track::default();
+            if let Some(first) = self.tracks.first_mut() {
+                // Timing meta moves to the conductor; notes, ports and names stay put.
+                let (timing, rest) =
+                    std::mem::take(&mut first.events)
+                        .into_iter()
+                        .partition(|(_, event)| {
+                            matches!(
+                                event,
+                                Event::Meta(
+                                    MetaMessage::Tempo(_)
+                                        | MetaMessage::TimeSignature(..)
+                                        | MetaMessage::KeySignature(..)
+                                        | MetaMessage::SmpteOffset(_)
+                                )
+                            )
+                        });
+                first.events = rest;
+                conductor.events = timing;
+                conductor.end = conductor.events.last().map_or(0, |&(tick, _)| tick);
+            }
+            conductor.rename("Conductor");
+            self.tracks.insert(0, conductor);
+        }
+        let conductor = &mut self.tracks[0];
+        // Reverse order: each setting is inserted at the front.
+        for (key, value) in [
+            (0x0d, &[0x5d][..]),
+            (0x0c, &[0x5b]),
+            (0x1d, &[0, 0]),
+            (0x06, &[6]),
+        ] {
+            let present = conductor.events.iter().any(|(tick, event)| {
+                *tick == 0
+                    && matches!(event, Event::Text(0x7f, bytes) if bytes.starts_with(&[0x03, 0x00, key]))
+            });
+            if !present {
+                conductor.set_orc_setting(key, value);
+            }
+        }
+    }
+
     pub fn remove_track(&mut self, index: usize) {
         let mut removed = self.tracks.remove(index);
         if self.tracks.is_empty() {
@@ -799,6 +995,12 @@ impl Song {
             .next_back()
             .unwrap_or(500_000);
         60_000_000.0 / f64::from(tempo)
+    }
+
+    pub fn set_meter(&mut self, beats: u8) {
+        self.tracks[0]
+            .events
+            .push((0, Event::Meta(MetaMessage::TimeSignature(beats, 2, 24, 8))));
     }
 
     pub fn set_tempo(&mut self, bpm: f64) {
@@ -857,7 +1059,94 @@ impl Song {
         Ok((song, riff))
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self> {
+    pub fn open_arrangement(path: &Path) -> Result<(Self, String)> {
+        let (mut song, riff) = Self::import(path)?;
+        if riff
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("orc"))
+        {
+            match crate::wave::Wave::try_orc_pool_with_cache(path) {
+                Ok(Some((wave, cache))) => {
+                    // Place the pool's clips on their Voyetra audio lanes as stored in `voyl`.
+                    let status = crate::orc::arrange(&mut song, wave, &cache);
+                    return Ok((song, status));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Ok((
+                        song,
+                        format!("Opened MIDI. Embedded WAV could not be decoded: {error}"),
+                    ))
+                }
+            }
+        }
+        Ok((song, "MIDI opened.".into()))
+    }
+
+    pub fn into_import_tracks(self, ppq: u16) -> Result<Vec<Track>> {
+        let scale = |tick: Tick| -> Result<Tick> {
+            let source = u128::from(self.ppq);
+            Ok(Tick::try_from(
+                (u128::from(tick) * u128::from(ppq) + source / 2) / source,
+            )?)
+        };
+        let mut tracks = self.tracks;
+        for track in &mut tracks {
+            let notes = track.notes();
+            for (tick, _) in &mut track.events {
+                *tick = scale(*tick)?;
+            }
+            track.end = scale(track.end)?;
+            for note in notes {
+                let start = track.events[note.on].0;
+                track.events[note.off].0 = track.events[note.off].0.max(start.saturating_add(1));
+            }
+            // Imported tracks use the destination project's tempo, meter and key.
+            track.events.retain(|(_, event)| {
+                !matches!(
+                    event,
+                    Event::Meta(
+                        MetaMessage::Tempo(_)
+                            | MetaMessage::TimeSignature(..)
+                            | MetaMessage::KeySignature(..)
+                    )
+                )
+            });
+        }
+        tracks.retain(Track::has_midi);
+        Ok(tracks)
+    }
+
+    /// Moves imported melodic tracks off MIDI channels that existing tracks already use
+    /// with a different instrument (the later program change would retune both).
+    /// Drums stay on channel 10. Returns how many clashes had no free channel left.
+    pub fn assign_free_channels(existing: &[Track], imported: &mut [Track]) -> usize {
+        let patch = |track: &Track| (track.setting(Some(0)), track.setting(None));
+        let mut used: std::collections::HashMap<u8, (u8, u8)> = existing
+            .iter()
+            .filter(|track| !track.is_audio())
+            .map(|track| (track.channel, patch(track)))
+            .collect();
+        let mut unresolved = 0;
+        for track in imported.iter_mut().filter(|track| !track.is_audio()) {
+            let wanted = patch(track);
+            let clash = track.channel != 9
+                && used
+                    .get(&track.channel)
+                    .is_some_and(|&owner| owner != wanted);
+            if clash {
+                match (0..16).find(|channel| *channel != 9 && !used.contains_key(channel)) {
+                    Some(free) => track.set_channel(free),
+                    None => unresolved += 1,
+                }
+            }
+            used.entry(track.channel).or_insert(wanted);
+        }
+        unresolved
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
         let smf = Smf::parse(bytes)?;
         if smf.header.format == Format::Sequential {
             return Err(invalid(
@@ -899,54 +1188,111 @@ impl Song {
         // Format 1 files may put channel initialization on a separate setup track.
         let mut setup = Vec::new();
         for (track_index, track) in tracks.iter().enumerate() {
-            if track.has_note_on() {
-                continue;
-            }
+            let has_notes = track.events.iter().any(|(_, event)| {
+                matches!(event, Event::Midi(_, MidiMessage::NoteOn { vel, .. }) if vel.as_int() > 0)
+            });
             for (event_index, (tick, event)) in track.events.iter().enumerate() {
                 if let Event::Midi(channel, message) = event {
                     for (index, cc) in INITIAL_SETTINGS.into_iter().enumerate() {
                         if let Some(value) = setting_value(*message, cc) {
-                            setup.push(((*tick, track_index, event_index), *channel, index, value));
+                            setup.push((
+                                (*tick, track_index, event_index),
+                                *channel,
+                                index,
+                                value,
+                                has_notes,
+                            ));
                         }
                     }
                 }
             }
         }
         setup.sort_unstable_by_key(|entry| entry.0);
-        for track in &mut tracks {
-            let Some((tick, _)) = track.first_note() else {
+        for (track_index, track) in tracks.iter_mut().enumerate() {
+            let Some((tick, event_index)) = track.first_note() else {
                 continue;
             };
             let mut settings = [None; 4];
-            for &(position, channel, index, value) in &setup {
-                // A setup-only track can appear after the instrument track in a type-1 file.
+            for &(position, channel, index, value, has_notes) in &setup {
                 if position.0 > tick {
                     break;
                 }
-                if channel == track.channel {
+                if channel == track.channel
+                    && position.1 != track_index
+                    && (position < (tick, track_index, event_index) || !has_notes)
+                {
                     settings[index] = Some(value);
                 }
             }
             track.inherited = Some((track.channel, settings));
         }
         Ok(Self {
+            accompaniment: None,
             transposed: 0,
             ppq: ppq.as_int(),
             tracks,
         })
     }
 
-    fn encode(&self) -> Result<Vec<u8>> {
+    pub fn vst_track_midi(&self, index: usize) -> Result<(Vec<u8>, u64)> {
+        let track = self.tracks.get(index).ok_or("Select a MIDI track first.")?;
+        if track.is_audio() || track.notes().is_empty() {
+            return Err("Select a MIDI track with notes to bounce.".into());
+        }
+        let mut song = self.clone();
+        song.accompaniment = None;
+        for (i, track) in song.tracks.iter_mut().enumerate() {
+            track.mute = false;
+            track.solo = false;
+            if i != index {
+                // Keep tempo events from every track, but send MIDI only from the selected one.
+                track.clear_midi();
+                track.clear_end();
+                track.clips.clear();
+            }
+        }
+        Ok((song.encode()?, song.timeline().duration))
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_midi(false)
+    }
+
+    pub fn encode_project_midi(&self) -> Result<Vec<u8>> {
+        self.encode_midi(true)
+    }
+
+    fn encode_midi(&self, include_audio_rows: bool) -> Result<Vec<u8>> {
         if self.tracks.len() > u16::MAX as usize {
             return Err(invalid("Too many MIDI tracks.").into());
         }
-        let format = if self.tracks.len() == 1 {
+        let format = if self
+            .tracks
+            .iter()
+            .filter(|track| {
+                include_audio_rows
+                    || !track.is_audio()
+                    || track
+                        .events
+                        .iter()
+                        .any(|(_, event)| matches!(event, Event::Meta(_)))
+            })
+            .count()
+            <= 1
+        {
             Format::SingleTrack
         } else {
             Format::Parallel
         };
         let mut smf = Smf::new(Header::new(format, Timing::Metrical(u15::from(self.ppq))));
-        for track in &self.tracks {
+        for track in self.tracks.iter().filter(|track| {
+            include_audio_rows
+                || !track.is_audio()
+                || track
+                    .events
+                    .iter()
+                    .any(|(_, event)| matches!(event, Event::Meta(_)))
+        }) {
             let mut events: Vec<_> = track
                 .events
                 .iter()
@@ -969,6 +1315,12 @@ impl Song {
                 previous = tick;
             }
             smf.tracks.push(output);
+        }
+        if smf.tracks.is_empty() {
+            smf.tracks.push(vec![TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            }]);
         }
         let mut bytes = Vec::new();
         smf.write_std(&mut bytes)?;
@@ -999,17 +1351,25 @@ impl Song {
     }
 
     pub fn timeline(&self) -> Timeline {
+        if let Some(group) = self.accompaniment.as_ref().filter(|group| group.enabled) {
+            let mut rendered = self.clone();
+            rendered.accompaniment = None;
+            let generated = group.tracks(self);
+            let first = rendered.tracks.len();
+            rendered.tracks.extend(generated);
+            let mut timeline = rendered.timeline();
+            // Reserve the same stem IDs across chord changes and temporary silence.
+            timeline.instrument_tracks.retain(|&index| index < first);
+            timeline
+                .instrument_tracks
+                .extend(first..rendered.tracks.len());
+            return timeline;
+        }
         let solo = self.tracks.iter().any(|track| track.solo);
         let mut events = Vec::new();
-        let mut instrument_tracks = Vec::new();
         let mut end = 0;
         for (index, track) in self.tracks.iter().enumerate() {
-            let instrument = track.has_note_on();
-            if instrument {
-                instrument_tracks.push(index);
-            }
-            // Keep shared controller and patch setup available when soloing an instrument.
-            let audible = !track.mute && (!solo || track.solo || !instrument);
+            let audible = !track.mute && (!solo || track.solo);
             if audible {
                 end = end.max(track.end);
             }
@@ -1017,25 +1377,23 @@ impl Song {
                 if matches!(event, Event::Meta(MetaMessage::Tempo(_)))
                     || (audible && matches!(event, Event::Midi(..)))
                 {
-                    let order = match event {
-                        Event::Meta(_) => 0,
-                        _ if !instrument => 1,
-                        _ => 2,
-                    };
-                    events.push((*tick, order, index, event));
+                    events.push((*tick, index, event));
                     end = end.max(*tick);
                 }
             }
         }
-        // Deliver setup before any same-tick instrument events while preserving track order
-        // within each group. In particular, program changes must precede the first attack.
-        events.sort_by_key(|&(tick, order, _, _)| (tick, order));
+        events.sort_by_key(|&(tick, _, _)| tick);
         let ppq = u128::from(self.ppq);
         let mut elapsed = 0_u128;
         let mut previous = 0;
         let mut tempo = 500_000;
         let mut packets = Vec::new();
-        for (tick, _, track, event) in events {
+        let first_notes: Vec<_> = self.tracks.iter().map(Track::first_note).collect();
+        for (tick, track, event) in events {
+            let source = &self.tracks[track];
+            let is_first_note = first_notes[track].is_some_and(|(first_tick, index)| {
+                first_tick == tick && std::ptr::eq(event, &source.events[index].1)
+            });
             elapsed += u128::from(tick - previous) * u128::from(tempo);
             previous = tick;
             match event {
@@ -1059,6 +1417,20 @@ impl Song {
                             (0xe0, (value & 127) as u8, (value >> 7) as u8, 3)
                         }
                     };
+                    let micros = (elapsed / ppq).min(u128::from(u64::MAX)) as u64;
+                    if is_first_note && source.inherited.is_some() {
+                        for cc in [Some(0), None] {
+                            packets.push(Packet {
+                                track,
+                                micros,
+                                bytes: match cc {
+                                    Some(cc) => [0xb0 | channel, cc, source.setting(Some(cc))],
+                                    None => [0xc0 | channel, source.setting(None), 0],
+                                },
+                                len: if cc.is_some() { 3 } else { 2 },
+                            });
+                        }
+                    }
                     packets.push(Packet {
                         track,
                         micros: (elapsed / ppq).min(u128::from(u64::MAX)) as u64,
@@ -1070,11 +1442,51 @@ impl Song {
             }
         }
         elapsed += u128::from(end - previous) * u128::from(tempo);
+        let clock = self.tempo_clock();
+        let mut duration = (elapsed / ppq).min(u128::from(u64::MAX)) as u64;
+        let mut clips = Vec::new();
+        let mut audio_tracks = Vec::new();
+        for (index, track) in self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, track)| track.is_audio())
+        {
+            audio_tracks.push(index);
+            for clip in &track.clips {
+                let micros = super::tick_time(&clock, clip.start, u64::MAX);
+                duration = duration.max(micros.saturating_add(clip.length()));
+                if !track.mute && (!solo || track.solo) {
+                    clips.push(crate::wave::PlaybackClip {
+                        track: index,
+                        micros: i128::from(micros),
+                        wave: clip.wave.clone(),
+                        edit: clip.edit.clone(),
+                    });
+                }
+            }
+        }
         Timeline {
-            instrument_tracks,
+            clips,
+            audio_tracks,
+            // Tracks that actually sound a note get their own instrument bus.
+            instrument_tracks: self
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, track)| {
+                    track.events.iter().any(|(_, event)| {
+                        matches!(
+                            event,
+                            Event::Midi(_, MidiMessage::NoteOn { vel, .. }) if vel.as_int() > 0
+                        )
+                    })
+                })
+                .map(|(index, _)| index)
+                .collect(),
             buses: self.tracks.iter().map(|t| t.bus.clone()).collect(),
             packets,
-            duration: (elapsed / ppq).min(u128::from(u64::MAX)) as u64,
+            duration,
         }
     }
 }
@@ -1087,16 +1499,11 @@ fn riff_midi(bytes: &[u8]) -> io::Result<&[u8]> {
     }
     let size = |field: &[u8]| u32::from_le_bytes(field.try_into().unwrap()) as usize;
     // Voyetra ORC files can append a separate WAVE form. Only inspect the RMID form.
-    let end = 8usize
-        .checked_add(size(&bytes[4..8]))
-        .ok_or_else(|| invalid("Invalid RMID size."))?;
-    let mut chunks = bytes
-        .get(12..end)
-        .ok_or_else(|| invalid("Truncated or invalid RMID container."))?;
-    while !chunks.is_empty() {
-        let header = chunks
-            .get(..8)
-            .ok_or_else(|| invalid("Truncated RMID chunk header."))?;
+    // Some writers overstate the RIFF size; read no further than the file itself.
+    let end = 8usize.saturating_add(size(&bytes[4..8])).min(bytes.len());
+    let mut chunks = &bytes[12..end];
+    // Fewer than eight trailing bytes cannot hold a chunk; treat them as padding.
+    while let Some(header) = chunks.get(..8) {
         let len = size(&header[4..8]);
         let body = &chunks[8..];
         let data = body
@@ -1105,10 +1512,8 @@ fn riff_midi(bytes: &[u8]) -> io::Result<&[u8]> {
         if &header[..4] == b"data" && data.starts_with(b"MThd") {
             return Ok(data);
         }
-        chunks = len
-            .checked_add(len % 2)
-            .and_then(|padded| body.get(padded..))
-            .ok_or_else(|| invalid("Missing RMID chunk padding."))?;
+        // The last chunk may omit its odd-length pad byte.
+        chunks = body.get(len + len % 2..).unwrap_or_default();
     }
     Err(invalid("The RMID container has no MIDI data chunk."))
 }
@@ -1116,6 +1521,108 @@ fn riff_midi(bytes: &[u8]) -> io::Result<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn midi_import_rescales_each_track_and_keeps_short_notes() -> Result<()> {
+        let mut source = Song::demo();
+        source.ppq = 480;
+        let mut lead = Track::default();
+        lead.add_note(480, 960, 60, 90);
+        lead.events
+            .push((0, Event::Meta(MetaMessage::Tempo(600_000.into()))));
+        let mut bass = Track::default();
+        bass.add_note(0, 1, 36, 95);
+        source.tracks = vec![Track::default(), lead, bass];
+        let tracks = source.into_import_tracks(96)?;
+        assert_eq!(tracks.len(), 2);
+        let lead = tracks[0].notes()[0];
+        let bass = tracks[1].notes()[0];
+        assert_eq!((lead.start, lead.end), (96, 192));
+        assert_eq!((bass.start, bass.end), (0, 1));
+        assert_eq!(tracks[0].events.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn imported_tracks_avoid_channels_with_other_instruments() {
+        let mut piano = Track::default();
+        piano.add_note(0, 96, 60, 90);
+        let mut organ = piano.clone();
+        organ.set_setting(None, 19);
+        let same = piano.clone();
+        let mut drums = piano.clone();
+        drums.set_channel(9);
+        let existing = [piano, drums.clone()];
+        let mut imported = vec![organ, same, drums];
+        assert_eq!(Song::assign_free_channels(&existing, &mut imported), 0);
+        // The organ moves; an identical piano and the drums may share their channels.
+        assert_eq!(
+            imported
+                .iter()
+                .map(|track| track.channel)
+                .collect::<Vec<_>>(),
+            [1, 0, 9]
+        );
+        assert!(imported[0].notes().iter().all(|note| note.channel == 1));
+    }
+
+    #[test]
+    fn external_midi_audio_companion_keeps_only_pcm_and_transport() {
+        let mut timeline = Song::demo().timeline();
+        let wave = std::sync::Arc::new(crate::wave::Wave {
+            path: std::path::PathBuf::new(),
+            rate: 44100,
+            samples: vec![[0.; 2]; 4],
+            peaks: vec![0.],
+        });
+        let clip = crate::wave::Clip::new(0, wave);
+        timeline.audio_tracks.push(0);
+        timeline.clips.push(crate::wave::PlaybackClip {
+            track: 0,
+            micros: -12,
+            wave: clip.wave,
+            edit: clip.edit,
+        });
+        let audio = timeline.wave_only();
+        assert_eq!(audio.duration, timeline.duration);
+        assert_eq!(audio.clips[0].micros, -12);
+        assert_eq!(audio.audio_tracks, vec![0]);
+        assert!(audio.packets.is_empty());
+        assert!(audio.instrument_tracks.is_empty());
+        assert!(!timeline.packets.is_empty());
+    }
+
+    #[test]
+    fn punch_clears_notes_starting_inside_and_cuts_notes_held_into_the_range() {
+        let mut track = Track::default();
+        track.add_note(0, 300, 60, 90); // held into the range: cut at 200
+        track.add_note(250, 260, 62, 90); // inside: removed
+        track.add_note(400, 500, 64, 90); // after: kept
+        track.clear_notes_in(200..400);
+        let notes: Vec<_> = track
+            .notes()
+            .iter()
+            .map(|n| (n.start, n.end, n.key))
+            .collect();
+        assert_eq!(notes, vec![(0, 200, 60), (400, 500, 64)]);
+    }
+
+    #[test]
+    fn wav_snap_uses_meter_beats_and_bar_boundaries() {
+        let mut song = Song::new();
+        let quarter = u64::from(song.ppq);
+        assert_eq!(song.snap_audio(quarter + 7, false), quarter);
+        assert_eq!(song.snap_audio(3 * quarter, true), 4 * quarter);
+        song.tracks[0].events.push((
+            4 * quarter,
+            Event::Meta(MetaMessage::TimeSignature(6, 3, 24, 8)),
+        ));
+        assert_eq!(
+            song.snap_audio(4 * quarter + quarter / 2 + 1, false),
+            4 * quarter + quarter / 2
+        );
+        assert_eq!(song.snap_audio(6 * quarter, true), 7 * quarter);
+    }
 
     #[test]
     fn orc_track_patches_become_editable_gm_program_changes() {
@@ -1197,7 +1704,15 @@ mod tests {
         riff.extend((chunks.len() as u32).to_le_bytes());
         riff.extend(chunks);
         assert_eq!(riff_midi(&riff).unwrap(), midi);
-        assert!(riff_midi(&riff[..riff.len() - 1]).is_err());
+        // A truncated MIDI chunk is still rejected...
+        assert!(riff_midi(&riff[..riff.len() - 4]).is_err());
+        // ...but an overstated RIFF size and a missing final pad byte are tolerated.
+        let mut overstated = riff.clone();
+        overstated[4..8].copy_from_slice(&(riff.len() as u32 + 64).to_le_bytes());
+        assert_eq!(riff_midi(&overstated).unwrap(), midi);
+        if !midi.len().is_multiple_of(2) {
+            assert_eq!(riff_midi(&riff[..riff.len() - 1]).unwrap(), midi);
+        }
         let mut oversized = riff.clone();
         oversized[26..30].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(riff_midi(&oversized).is_err());
@@ -1280,6 +1795,41 @@ mod tests {
     }
 
     #[test]
+    fn orc_program_on_later_setup_track_initializes_the_first_note() {
+        let mut song = Song::new();
+        song.tracks[0].set_channel(3);
+        song.tracks[0].add_note(0, 480, 60, 100);
+        song.add_track();
+        song.tracks[1].events.push((
+            0,
+            Event::Midi(3, MidiMessage::ProgramChange { program: 73.into() }),
+        ));
+        let midi = song.encode().unwrap();
+        let mut riff = b"RIFF".to_vec();
+        riff.extend((12 + midi.len() as u32 + (midi.len() % 2) as u32).to_le_bytes());
+        riff.extend(b"RMIDdata");
+        riff.extend((midi.len() as u32).to_le_bytes());
+        riff.extend(&midi);
+        if !midi.len().is_multiple_of(2) {
+            riff.push(0);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("patch.orc");
+        fs::write(&path, riff).unwrap();
+        let (loaded, _) = Song::import(&path).unwrap();
+        assert_eq!(loaded.tracks[0].setting(None), 73);
+        assert_eq!(crate::gm::instrument(&loaded.tracks[0]), "Flute");
+        let packets = loaded.timeline().packets;
+        let change = packets
+            .iter()
+            .position(|p| p.track == 0 && p.bytes == [0xc3, 73, 0]);
+        let note = packets
+            .iter()
+            .position(|p| p.track == 0 && p.bytes == [0x93, 60, 100]);
+        assert!(change.unwrap() < note.unwrap());
+    }
+
+    #[test]
     fn imported_delayed_program_before_first_note_is_editable() {
         let mut song = Song::new();
         let track = &mut song.tracks[0];
@@ -1295,51 +1845,34 @@ mod tests {
     }
 
     #[test]
-    fn format_one_fixture_keeps_program_and_overlapping_note_pairs() {
-        // Fixed SMF bytes exercise import independently of our own MIDI writer.
-        let fixture = b"MThd\0\0\0\x06\0\x01\0\x02\x01\xe0\
-            MTrk\0\0\0\x1c\
-            \0\x90\x3c\x60\x78\x90\x3c\x64\
-            \x78\x80\x3c\0\x78\x80\x3c\0\
-            \0\x90\x40\x55\x78\x80\x40\0\0\xff\x2f\0\
-            MTrk\0\0\0\x07\0\xc0\x49\0\xff\x2f\0";
-        let song = Song::decode(fixture).unwrap();
-        let notes = song.tracks[0].notes();
-        assert_eq!(song.tracks[0].setting(None), 73);
-        assert_eq!(
-            (notes[0].start, notes[0].end, notes[0].velocity),
-            (0, 240, 96)
-        );
-        assert_eq!(
-            (notes[1].start, notes[1].end, notes[1].velocity),
-            (120, 360, 100)
-        );
-
-        let mut timeline = song.timeline();
-        timeline.seek(400_000);
-        let at_cue: Vec<_> = timeline
-            .packets
-            .iter()
-            .filter(|p| p.micros == 0)
-            .map(|p| p.bytes)
-            .collect();
-        assert_eq!(at_cue, [[0xc0, 73, 0], [0x90, 64, 85]]);
+    fn vst_track_bounce_retains_tempo_and_only_selected_notes() {
+        let mut song = Song::new();
+        song.set_tempo(60.0);
+        song.tracks[0].add_note(0, 480, 60, 90);
+        song.add_track();
+        song.tracks[1].mute = true;
+        song.tracks[1].add_note(480, 960, 72, 80);
+        let (bytes, length) = song.vst_track_midi(1).unwrap();
+        let rendered = Song::decode(&bytes).unwrap();
+        assert!(rendered.tracks[0].notes().is_empty());
+        assert_eq!(rendered.tracks[1].notes()[0].start, 480);
+        assert_eq!(rendered.tracks[1].notes()[0].key, 72);
+        assert_eq!(length, 2_000_000);
+        assert_eq!(rendered.timeline().duration, length);
     }
 
     #[test]
-    fn later_setup_track_initializes_same_tick_note_during_solo() {
+    fn seeking_keeps_a_retrigger_after_the_first_note_ends() {
         let mut song = Song::new();
-        song.tracks[0].add_note(0, 480, 60, 96);
-        song.add_track();
-        song.tracks[1].set_channel(0);
-        song.tracks[1].set_setting(None, 73);
-
-        let mut song = Song::decode(&song.encode().unwrap()).unwrap();
-        assert_eq!(song.tracks[0].setting(None), 73);
-        song.tracks[0].solo = true;
-        let timeline = song.timeline();
-        assert_eq!(timeline.packets[0].bytes, [0xc0, 73, 0]);
-        assert_eq!(timeline.packets[1].bytes, [0x90, 60, 96]);
+        let track = &mut song.tracks[0];
+        track.add_note(0, 240, 60, 70);
+        track.add_note(120, 480, 60, 100);
+        let mut timeline = song.timeline();
+        timeline.seek(300_000);
+        assert!(timeline
+            .packets
+            .iter()
+            .any(|packet| packet.micros == 0 && packet.bytes == [0x90, 60, 100]));
     }
 
     #[test]
@@ -1376,6 +1909,28 @@ mod tests {
                 .collect();
             assert_eq!(at_cue, expected);
         }
+    }
+
+    #[test]
+    fn painted_controller_precedes_same_tick_attack_and_replaces_values() {
+        let mut song = Song::new();
+        song.tracks[0].add_note(0, 480, 60, 96);
+        song.tracks[0].paint_controller(11, &[(0, 40), (240, 90)]);
+        song.tracks[0].paint_controller(11, &[(240, 70)]);
+        assert_eq!(
+            song.tracks[0].controller_points(11).collect::<Vec<_>>(),
+            [(0, 40), (240, 70)]
+        );
+        let timeline = song.timeline();
+        let first: Vec<_> = timeline
+            .packets
+            .iter()
+            .filter(|p| p.micros == 0 && p.bytes[0] & 0xf0 != 0xc0)
+            .map(|p| p.bytes[0] & 0xf0)
+            .collect();
+        let cc = first.iter().position(|&s| s == 0xb0).unwrap();
+        let on = first.iter().position(|&s| s == 0x90).unwrap();
+        assert!(cc < on, "automation must reach the synth before the attack");
     }
 
     #[test]

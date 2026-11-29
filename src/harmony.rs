@@ -1,4 +1,4 @@
-use crate::song::{Note, Song, Tick};
+use crate::song::{Song, Tick};
 
 pub const MAJOR: [&str; 15] = [
     "Cb", "Gb", "Db", "Ab", "Eb", "Bb", "F", "C", "G", "D", "A", "E", "B", "F#", "C#",
@@ -39,6 +39,29 @@ pub fn transpose_key(accidentals: i8, minor: bool, semitones: i8) -> i8 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chord(u8, &'static str);
 impl Chord {
+    pub fn pitches(self, octave: u8, inversion: usize) -> Vec<u8> {
+        let shape = CHORDS.iter().find(|(_, name)| *name == self.1).unwrap().0;
+        let inversion = inversion.min(shape.len() - 1);
+        let root = 12 * u16::from(octave) + u16::from(self.0);
+        shape
+            .iter()
+            .cycle()
+            .skip(inversion)
+            .take(shape.len())
+            .enumerate()
+            .filter_map(|(index, &interval)| {
+                let key = root
+                    + u16::from(interval)
+                    + if index + inversion >= shape.len() {
+                        12
+                    } else {
+                        0
+                    };
+                (key <= 127).then_some(key as u8)
+            })
+            .collect()
+    }
+
     pub fn label(self, flats: bool) -> String {
         let names = if flats {
             [
@@ -53,8 +76,7 @@ impl Chord {
     }
 }
 
-// Detection and the piano roll's chord tools share the same interval definitions.
-const QUALITIES: [(&[u8], &str); 11] = [
+const CHORDS: &[(&[u8], &str)] = &[
     (&[0, 4, 7, 11], "maj7"),
     (&[0, 4, 7, 10], "7"),
     (&[0, 3, 7, 10], "m7"),
@@ -68,9 +90,10 @@ const QUALITIES: [(&[u8], &str); 11] = [
     (&[0, 5, 7], "sus4"),
 ];
 
+// Detection, generated voicings and the piano roll's chord tools share CHORDS.
 impl Chord {
     fn intervals(self) -> &'static [u8] {
-        QUALITIES
+        CHORDS
             .iter()
             .find(|(_, name)| *name == self.1)
             .map_or(&[0], |(keys, _)| *keys)
@@ -87,9 +110,9 @@ impl Chord {
             .unwrap_or(target)
     }
 
+    /// Close voicing nearest `target`; `inverted` puts the third (or second tone) in the bass.
     pub(crate) fn voicing(self, target: u8, inverted: bool) -> Vec<u8> {
-        let intervals = self.intervals();
-        let mut offsets = intervals.to_vec();
+        let mut offsets = self.intervals().to_vec();
         let mut bass = self.0;
         if inverted && offsets.len() > 1 {
             let first = offsets[1];
@@ -112,7 +135,7 @@ pub(super) fn detect(mask: u16, bass: u8) -> Option<Chord> {
     for distance in 0..12 {
         let root = (bass + distance) % 12;
         let shifted = ((mask >> root) | (mask << (12 - root))) & 0xfff;
-        for (intervals, name) in QUALITIES {
+        for &(intervals, name) in CHORDS {
             if intervals.iter().fold(0, |bits, &n| bits | (1 << n)) == shifted {
                 return Some(Chord(root, name));
             }
@@ -121,16 +144,15 @@ pub(super) fn detect(mask: u16, bass: u8) -> Option<Chord> {
     None
 }
 
-pub fn progression(song: &Song, lanes: &[Vec<Note>]) -> Vec<(Tick, Option<Chord>)> {
+pub fn progression(song: &Song) -> Vec<(Tick, Option<Chord>)> {
     let solo = song.tracks.iter().any(|track| track.solo);
     let mut events = Vec::new();
-    for (_, notes) in song
-        .tracks
-        .iter()
-        .zip(lanes)
-        .filter(|(t, _)| !t.mute && (!solo || t.solo))
-    {
-        for note in notes.iter().filter(|n| n.channel != 9 && n.end > n.start) {
+    for track in song.tracks.iter().filter(|t| !t.mute && (!solo || t.solo)) {
+        for note in track
+            .notes()
+            .into_iter()
+            .filter(|n| n.channel != 9 && n.end > n.start)
+        {
             events.push((note.start, note.key, true));
             events.push((note.end, note.key, false));
         }
@@ -227,6 +249,12 @@ pub(super) fn draw_ruler(frame: &super::Frame, model: &super::Model, gutter: i32
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn generated_voicing_respects_inversions() {
+        assert_eq!(Chord(0, "").pitches(5, 1), [64, 67, 72]);
+        assert_eq!(Chord(9, "m7").pitches(4, 0), [57, 60, 64, 67]);
+    }
+
     #[test]
     fn detects_inverted_major_and_dominant_seventh() {
         assert_eq!(

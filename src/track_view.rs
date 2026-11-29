@@ -17,7 +17,7 @@ pub(super) const HEADERS: [&str; 10] = [
     "Instrument",
 ];
 pub(super) fn values(i: usize, t: &song::Track) -> [String; 10] {
-    [
+    let mut labels = [
         (i + 1).to_string(),
         t.name(),
         (t.channel + 1).to_string(),
@@ -28,7 +28,11 @@ pub(super) fn values(i: usize, t: &song::Track) -> [String; 10] {
         if t.mute { "M" } else { "·" }.into(),
         if t.solo { "S" } else { "·" }.into(),
         gm::instrument(t).into(),
-    ]
+    ];
+    if t.is_audio() {
+        labels[2..=4].fill("—".into());
+    }
+    labels
 }
 fn cells(x: i32, y: i32, labels: impl IntoIterator<Item = impl AsRef<str>>) {
     for (i, label) in labels.into_iter().enumerate() {
@@ -71,7 +75,66 @@ pub(super) fn seek_ruler(
     }
     false
 }
-pub(super) fn handle(frame: &Frame, model: &Model, event: Event, tx: app::Sender<Action>) -> bool {
+#[derive(Clone, Copy)]
+pub(super) enum Snap {
+    Off,
+    Beat,
+    Bar,
+}
+
+pub(super) struct WaveDrag {
+    track: usize,
+    clip: usize,
+    anchor: Tick,
+    start: Tick,
+}
+
+type WavePreview = (usize, usize, Tick);
+
+fn pointer_tick(frame: &Frame, model: &Model, x: i32) -> Tick {
+    let ppq = i128::from(model.song.ppq);
+    (i128::from(model.view_beat) * ppq
+        + i128::from(x - GUTTER) * i128::from(BEATS) * ppq
+            / i128::from((frame.w() - GUTTER).max(1)))
+    .clamp(0, i128::from(i64::MAX)) as Tick
+}
+
+pub(super) fn handle(
+    frame: &mut Frame,
+    model: &Model,
+    event: Event,
+    tx: app::Sender<Action>,
+    drag: &mut Option<WaveDrag>,
+    preview: &std::cell::Cell<Option<WavePreview>>,
+) -> bool {
+    if event == Event::Push {
+        *drag = None;
+        preview.set(None);
+    }
+    if let Some(active) = drag.as_ref() {
+        if event == Event::Drag {
+            let cursor = pointer_tick(frame, model, app::event_x() - frame.x());
+            let destination = (i128::from(active.start) + i128::from(cursor)
+                - i128::from(active.anchor))
+            .clamp(0, i128::from(i64::MAX)) as Tick;
+            let destination = match model.wave_snap {
+                Snap::Off => destination,
+                Snap::Beat => model.song.snap_audio(destination, false),
+                Snap::Bar => model.song.snap_audio(destination, true),
+            };
+            preview.set(Some((active.track, active.clip, destination)));
+            frame.redraw();
+            return true;
+        }
+        if event == Event::Released {
+            *drag = None;
+            if let Some((track, clip, start)) = preview.take() {
+                tx.send(Action::MoveWave(track, clip, Some(start)));
+                frame.redraw();
+            }
+            return true;
+        }
+    }
     if seek_ruler(frame, model, event, GUTTER, tx) {
         return true;
     }
@@ -95,13 +158,47 @@ pub(super) fn handle(frame: &Frame, model: &Model, event: Event, tx: app::Sender
             tx.send(Action::ScrollTracks(first));
             true
         }
-        Event::Push if app::event_mouse_button() == MouseButton::Left => {
+        Event::Push
+            if matches!(
+                app::event_mouse_button(),
+                MouseButton::Left | MouseButton::Right
+            ) =>
+        {
             let _ = frame.clone().take_focus();
             let y = app::event_y() - frame.y() - RULER;
             if y >= 0 {
                 let index = first_lane(frame, model) + (y / LANE) as usize;
                 if index < model.song.tracks.len() {
                     let x = app::event_x() - frame.x();
+                    let track = &model.song.tracks[index];
+                    let right_click = app::event_mouse_button() == MouseButton::Right;
+                    if track.is_audio() && x >= GUTTER {
+                        let clock = model.song.tempo_clock();
+                        let tick = pointer_tick(frame, model, x);
+                        if let Some(clip) = track
+                            .clips
+                            .iter()
+                            .rposition(|clip| clip.start <= tick && tick < clip_end(clip, &clock))
+                        {
+                            if right_click {
+                                tx.send(Action::DeleteWave(index, clip));
+                            } else if app::event_clicks() {
+                                tx.send(Action::MoveWave(index, clip, None));
+                            } else {
+                                *drag = Some(WaveDrag {
+                                    track: index,
+                                    clip,
+                                    anchor: tick,
+                                    start: track.clips[clip].start,
+                                });
+                                tx.send(Action::Lane(index, false));
+                            }
+                            return true;
+                        }
+                    }
+                    if right_click {
+                        return false;
+                    }
                     let col = OFFSETS
                         .partition_point(|&offset| offset <= x)
                         .saturating_sub(1);
@@ -131,7 +228,12 @@ pub(super) fn handle(frame: &Frame, model: &Model, event: Event, tx: app::Sender
     }
 }
 
-pub(super) fn draw_tracks(frame: &Frame, model: &Model) {
+fn clip_end(clip: &wave::Clip, clock: &dyn Fn(u64) -> Tick) -> Tick {
+    let start = tick_time(clock, clip.start, u64::MAX);
+    clock(start.saturating_add(clip.length())).saturating_add(1)
+}
+
+pub(super) fn draw_tracks(frame: &Frame, model: &Model, preview: Option<WavePreview>) {
     let (x, y, w, h) = (frame.x(), frame.y(), frame.w(), frame.h());
     let left = x + GUTTER;
     let width = w - GUTTER;
@@ -147,6 +249,8 @@ pub(super) fn draw_tracks(frame: &Frame, model: &Model) {
     cells(x, y + CHORD_BAND, HEADERS);
     let first = first_lane(frame, model);
     let visible = ((h - RULER + LANE - 1) / LANE) as usize;
+    let has_audio = model.song.tracks.iter().any(song::Track::is_audio);
+    let clock = has_audio.then(|| model.song.tempo_clock());
     let solo = model.song.tracks.iter().any(|track| track.solo);
     for (row, track) in model
         .song
@@ -179,7 +283,12 @@ pub(super) fn draw_tracks(frame: &Frame, model: &Model) {
         let mut labels = values(index, track);
         labels[9] = gm::resolved(track, model.font.as_deref()).into();
         cells(x, top, labels);
-        for right in &OFFSETS[3..=7] {
+        let arrows = if track.is_audio() {
+            &OFFSETS[6..=7]
+        } else {
+            &OFFSETS[3..=7]
+        };
+        for right in arrows {
             let cx = x + right - 6;
             draw::draw_polygon(cx - 3, top + 9, cx + 3, top + 9, cx, top + 5);
             draw::draw_polygon(cx - 3, top + 15, cx + 3, top + 15, cx, top + 19);
@@ -189,6 +298,36 @@ pub(super) fn draw_tracks(frame: &Frame, model: &Model) {
         } else {
             color
         };
+        if let Some(clock) = &clock {
+            for (clip_index, source) in track.clips.iter().enumerate() {
+                let mut clip = source.clone();
+                if let Some((_, _, tick)) =
+                    preview.filter(|&(row, item, _)| row == index && item == clip_index)
+                {
+                    clip.start = tick;
+                }
+                let stop = clip_end(&clip, clock);
+                if clip.start >= end || stop <= start {
+                    continue;
+                }
+                let a = pos(clip.start.max(start));
+                let b = pos(stop.min(end)).max(a + 1);
+                draw::draw_rect_fill(a, top + 3, b - a, LANE - 6, fill);
+                draw::set_draw_color(ink);
+                draw::draw_rect(a, top + 3, b - a, LANE - 6);
+                let begin = clip.start.max(start) - clip.start;
+                let visible = stop.min(end) - clip.start - begin;
+                for x in a..b {
+                    let tick = begin + visible * (x - a) as u64 / (b - a) as u64;
+                    let frame = u128::from(tick) * u128::from(clip.edit.last - clip.edit.first)
+                        / u128::from(stop - clip.start);
+                    let peak_index = (u128::from(clip.edit.first) + frame) as usize / 256;
+                    let peak = clip.wave.peaks[peak_index.min(clip.wave.peaks.len() - 1)];
+                    let height = (peak * 10.).ceil() as i32;
+                    draw::draw_line(x, top + LANE / 2 - height, x, top + LANE / 2 + height);
+                }
+            }
+        }
         for note in &model.lanes[index] {
             let stop = note.end.max(note.start + 1);
             if note.start >= end || stop <= start {
@@ -213,6 +352,21 @@ pub(super) fn draw_tracks(frame: &Frame, model: &Model) {
             RULER - CHORD_BAND,
             Align::Inside | Align::Left,
         );
+    }
+    // FEATURE: punch range, as red edges joined by a band in the ruler.
+    if let Some((punch_in, punch_out)) = model.punch {
+        if punch_in < end && punch_out > start {
+            let a = pos(punch_in.max(start));
+            let b = pos(punch_out.min(end));
+            let red = Color::from_rgb(220, 70, 70);
+            draw::draw_rect_fill(a, y + RULER - 4, (b - a).max(1), 3, red);
+            draw::set_draw_color(red);
+            for (tick, x) in [(punch_in, a), (punch_out, b)] {
+                if (start..end).contains(&tick) {
+                    draw::draw_line(x, y + RULER - 4, x, y + h - 1);
+                }
+            }
+        }
     }
     harmony::draw_ruler(frame, model, GUTTER);
     draw::pop_clip();

@@ -229,7 +229,8 @@ impl Gesture {
             origin,
             target,
             mode,
-            additive: app::event_state().contains(Shortcut::Shift),
+            additive: app::event_state().contains(Shortcut::Shift)
+                || app::event_state().contains(Shortcut::Ctrl),
             y: app::event_y(),
         }
     }
@@ -370,7 +371,7 @@ pub fn install(frame: &mut Frame, model: &Rc<RefCell<Model>>, tx: app::Sender<Ac
         if let Ok(m) = data.try_borrow() {
             draw_grid(f, &m);
             draw_lane(f, &m);
-            draw_preview(f, &m, &m.pattern);
+            draw_preview(f, &m, &m.pattern_preview);
             if let Some(drag) = *preview.borrow() {
                 if drag.gesture.track == m.track && drag.start != drag.end {
                     draw_drag(f, &m, drag);
@@ -424,6 +425,10 @@ pub fn install(frame: &mut Frame, model: &Rc<RefCell<Model>>, tx: app::Sender<Ac
                 let _ = f.take_focus();
                 match app::event_mouse_button() {
                     MouseButton::Right => tx.send(Action::EraseNote(origin)),
+                    MouseButton::Left if app::event_clicks() && m.hit(origin).is_some() => {
+                        drag.borrow_mut().take();
+                        tx.send(Action::EditNoteAt(origin));
+                    }
                     MouseButton::Left => {
                         *drag.borrow_mut() = Some(Drag {
                             gesture: Gesture::new(f, &m, origin),
@@ -457,6 +462,22 @@ pub fn install(frame: &mut Frame, model: &Rc<RefCell<Model>>, tx: app::Sender<Ac
                 if drag.borrow().is_none() {
                     let key = i32::from(m.high_key) - app::event_dy_value();
                     tx.send(Action::ScrollPitch(key.clamp(ROWS - 1, 127) as u8));
+                }
+            }
+            Event::Move => {
+                // Show a resize cursor over note edges, as Studio's roll did.
+                let edge = grid_point(f, &m, x, y).and_then(|p| note_edge(f, &m, p, x));
+                if let Some(mut window) = f.window() {
+                    window.set_cursor(if edge.is_some() {
+                        fltk::enums::Cursor::WE
+                    } else {
+                        fltk::enums::Cursor::Default
+                    });
+                }
+            }
+            Event::Leave => {
+                if let Some(mut window) = f.window() {
+                    window.set_cursor(fltk::enums::Cursor::Default);
                 }
             }
             Event::Unfocus => {
@@ -615,8 +636,8 @@ pub fn gesture(
         }
         Tool::Velocity => {}
         _ => {
-            model.pattern.clear();
-            model.pattern = if tool == Tool::Motif {
+            model.pattern_preview.clear();
+            model.pattern_preview = if tool == Tool::Motif {
                 motif_notes(model, origin.tick, end.tick)?
             } else {
                 chord_notes(model, tool, origin, length, velocity)?

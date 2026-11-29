@@ -139,6 +139,9 @@ pub fn prepend_count_in(timeline: &mut Timeline, beats: u8, interval: u64, sound
     for packet in &mut timeline.packets {
         packet.micros = packet.micros.saturating_add(lead);
     }
+    for clip in &mut timeline.clips {
+        clip.micros += i128::from(lead);
+    }
     let track = timeline.buses.len() - 1;
     for beat in 0..beats {
         let micros = interval * u64::from(beat);

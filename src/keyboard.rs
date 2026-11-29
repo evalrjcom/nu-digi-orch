@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::mpsc::Sender;
+use crate::recording::{Target, Thru};
 
 const WHITE: [u8; 13] = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21];
 const BLACK: [(usize, u8); 9] = [
@@ -15,16 +15,36 @@ const BLACK: [(usize, u8); 9] = [
 ];
 const KEYS: &str = "q1w2er3t4y5ui6o7p[8]9\\";
 
+/// What the piano's route keeps open. Notes themselves go through the shared [`Thru`].
+enum Sink {
+    /// The built-in SoundFont synth on its own audio stream.
+    Synth { _stream: audio::Playback },
+    /// A MIDI output such as Microsoft GS Wavetable Synth, shared with song playback.
+    Midi { port: String },
+}
+
+impl Sink {
+    fn matches(&self, midi: Option<&str>) -> bool {
+        match (self, midi) {
+            (Self::Synth { .. }, None) => true,
+            (Self::Midi { port, .. }, Some(name)) => port == name,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     base: u8,
     held: [bool; 22],
     mouse: Option<usize>,
     channel: u8,
-    sender: Option<Sender<song::Packet>>,
-    stream: Option<audio::Playback>,
+    sink: Option<Sink>,
     capture: Option<crate::recording::Capture>,
     docked: bool,
+    patch: [u8; 5],
+    /// Live route shared with the hardware controller's driver thread.
+    thru: Arc<Thru>,
 }
 
 impl State {
@@ -51,18 +71,41 @@ impl State {
         }
         let after = self.active(index);
         if before != after {
-            let note = packet(
-                self.channel,
-                if after { 0x90 } else { 0x80 },
+            let note = [
+                (if after { 0x90 } else { 0x80 }) | self.channel,
                 self.base + index as u8,
                 if after { 96 } else { 0 },
-                3,
-            );
-            if let Some(sender) = &self.sender {
-                let _ = sender.send(note);
-            }
+            ];
+            self.thru.send(note);
             if let Some(capture) = &self.capture {
-                capture.send(note.bytes);
+                capture.send(note);
+            }
+        }
+    }
+
+    /// Plays an on-screen bend or modulation move and captures it during a take.
+    fn slider(&self, bytes: [u8; 3], time: std::time::Instant) {
+        let played = self.thru.play(bytes);
+        if let Some(capture) = &self.capture {
+            capture.send_at(time, played);
+        }
+    }
+
+    /// Records a hardware message that the thru already played on the driver thread.
+    fn captured(&self, bytes: [u8; 3], time: std::time::Instant) {
+        if let Some(capture) = &self.capture {
+            capture.send_at(time, bytes);
+        }
+    }
+
+    /// Silences held controller notes, pedals and bend. With `capture`, the releases
+    /// also end the take's notes (the controller was unplugged mid-take).
+    fn release_controller(&self, capture: bool) {
+        let sent = self.thru.release();
+        if let Some(take) = self.capture.as_ref().filter(|_| capture) {
+            let now = std::time::Instant::now();
+            for bytes in sent {
+                take.send_at(now, bytes);
             }
         }
     }
@@ -112,25 +155,18 @@ impl State {
     }
 }
 
-fn packet(channel: u8, code: u8, a: u8, b: u8, len: usize) -> song::Packet {
-    song::Packet {
-        track: 0,
-        micros: 0,
-        bytes: [code | channel, a, b],
-        len,
-    }
-}
-
 pub(super) struct Keyboard {
     window: Window,
     keys: Frame,
     chord: Frame,
     state: Rc<RefCell<State>>,
+    pitch: fltk::valuator::HorNiceSlider,
+    modulation: fltk::valuator::HorNiceSlider,
 }
 
 impl Keyboard {
     pub fn new(tx: app::Sender<Action>) -> Self {
-        let mut window = Window::new(140, 160, 720, 222, "Virtual piano");
+        let mut window = Window::new(140, 160, 720, 280, "Virtual piano");
         window.set_color(BG);
         flat_label(
             14,
@@ -291,12 +327,45 @@ impl Keyboard {
             drop(state);
             dock_window.hide();
         });
+        flat_label(14, 212, 85, 25, "Pitch bend", 13, SUBTLE);
+        let mut pitch = fltk::valuator::HorNiceSlider::new(100, 212, 180, 25, None);
+        pitch.set_bounds(-8192., 8191.);
+        pitch.set_step(1., 1);
+        pitch.set_value(0.);
+        pitch.set_tooltip("Pitch bend. Use Center to reset.");
+        let shared = state.clone();
+        pitch.set_callback(move |slider| {
+            let bend = slider.value() as i32 + 8192;
+            shared.borrow().slider(
+                [0xe0, (bend & 127) as u8, (bend >> 7) as u8],
+                std::time::Instant::now(),
+            );
+        });
+        let mut center = Button::new(290, 212, 65, 25, "Center");
+        let mut centered = pitch.clone();
+        center.set_callback(move |_| {
+            centered.set_value(0.);
+            centered.do_callback();
+        });
+        flat_label(377, 212, 92, 25, "Modulation", 13, SUBTLE);
+        let mut modulation = fltk::valuator::HorNiceSlider::new(473, 212, 233, 25, None);
+        modulation.set_bounds(0., 127.);
+        modulation.set_step(1., 1);
+        modulation.set_tooltip("Modulation wheel (MIDI CC1)");
+        let shared = state.clone();
+        modulation.set_callback(move |slider| {
+            shared
+                .borrow()
+                .slider([0xb0, 1, slider.value() as u8], std::time::Instant::now());
+        });
         window.end();
         Self {
             window,
             keys,
             chord,
             state,
+            pitch,
+            modulation,
         }
     }
 
@@ -323,52 +392,165 @@ impl Keyboard {
         self.chord.redraw();
     }
 
-    pub fn open(
+    /// The live route a hardware controller plays through.
+    pub fn thru(&self) -> Arc<Thru> {
+        self.state.borrow().thru.clone()
+    }
+
+    /// Captures a hardware message during a take (it has already sounded).
+    pub fn controller(&self, bytes: [u8; 3], time: std::time::Instant) {
+        self.state.borrow().captured(bytes, time);
+    }
+
+    /// Releases controller notes, pedals and bend, and recentres the on-screen sliders.
+    /// `capture` also writes the releases into a running take.
+    pub fn release_controller(&mut self, capture: bool) {
+        self.state.borrow().release_controller(capture);
+        self.reset_sliders();
+    }
+
+    fn reset_sliders(&mut self) {
+        // Set without callbacks: the release above already sent the neutral values.
+        self.pitch.set_value(0.);
+        self.modulation.set_value(0.);
+    }
+
+    /// True while the piano has somewhere to send notes.
+    pub fn connected(&self) -> bool {
+        self.state.borrow().sink.is_some()
+    }
+
+    /// Releases held notes and closes the piano's output.
+    pub fn disconnect(&mut self) {
+        let mut state = self.state.borrow_mut();
+        state.release();
+        let channel = state.channel;
+        state.thru.route(None, channel);
+        state.sink = None;
+        drop(state);
+        self.reset_sliders();
+    }
+
+    /// Routes the piano to `midi` (a MIDI output) or, without one, to the SoundFont.
+    /// Re-sends the track's bank, volume, pan and program whenever the route changes.
+    /// Returns `true` when the route or instrument changed, so callers can report
+    /// routing once instead of on every UI sync.
+    pub fn connect(
         &mut self,
-        font: &Arc<rustysynth::SoundFont>,
+        font: Option<&Arc<rustysynth::SoundFont>>,
+        midi: Option<(String, audio::SharedMidiOut)>,
         track: &song::Track,
         levels: Arc<effects::Levels>,
         device: Option<&audio::SoundDevice>,
-    ) -> song::Result<()> {
-        if self.state.borrow().stream.is_none() {
-            let channel = track.channel;
-            let timeline = song::Timeline {
-                instrument_tracks: vec![0],
-                buses: vec![Arc::new(track.bus.snapshot())],
-                packets: vec![],
-                duration: 86_400_000_000,
-            };
-            // Keep audition voices separate from the song's transport and export.
-            let stream = audio::Playback::software(font, timeline, true, device, levels, true)?;
-            let sender = stream
-                .notes
-                .as_ref()
-                .expect("software audition input")
-                .clone();
-            for (cc, value) in [
-                (0, track.setting(Some(0))),
-                (7, track.setting(Some(7))),
-                (10, track.setting(Some(10))),
-            ] {
-                sender.send(packet(channel, 0xb0, cc, value, 3))?;
-            }
-            sender.send(packet(channel, 0xc0, track.setting(None), 0, 2))?;
-            let mut state = self.state.borrow_mut();
-            state.channel = channel;
-            state.sender = Some(sender);
-            state.stream = Some(stream);
+    ) -> song::Result<bool> {
+        let channel = track.channel;
+        let patch = [
+            track.setting(Some(0)),
+            track.setting(Some(32)),
+            track.setting(Some(7)),
+            track.setting(Some(10)),
+            track.setting(None),
+        ];
+        let unchanged = {
+            let state = self.state.borrow();
+            state.channel == channel
+                && state.patch == patch
+                && state
+                    .sink
+                    .as_ref()
+                    .is_some_and(|sink| sink.matches(midi.as_ref().map(|(name, _)| name.as_str())))
+        };
+        if unchanged {
+            return Ok(false);
         }
+        let (sink, target) = match (midi, font) {
+            (Some((port, output)), _) => (Sink::Midi { port }, Target::Midi(output)),
+            (None, Some(font)) => {
+                let timeline = song::Timeline {
+                    clips: vec![],
+                    audio_tracks: vec![],
+                    instrument_tracks: vec![0],
+                    buses: vec![Arc::new(track.bus.snapshot())],
+                    packets: vec![],
+                    duration: 86_400_000_000,
+                };
+                // Keep audition voices separate from the song's transport and export.
+                let stream =
+                    audio::Playback::software(Some(font), timeline, true, device, levels, true)?;
+                // FIX: report a missing audition input as an error instead of panicking the UI.
+                let sender = stream
+                    .notes
+                    .as_ref()
+                    .ok_or("The software synthesizer has no audition input.")?
+                    .clone();
+                (Sink::Synth { _stream: stream }, Target::Synth(sender))
+            }
+            (None, None) => {
+                return Err("Load an SF2 SoundFont, or choose a MIDI output such as \
+                     Microsoft GS Wavetable Synth, to play the virtual piano."
+                    .into())
+            }
+        };
+        let mut state = self.state.borrow_mut();
+        // Release the old route before applying the new instrument on shared MIDI outputs.
+        state.release();
+        state.thru.route(Some(target), channel);
+        for (cc, value) in [0, 32, 7, 10].into_iter().zip(patch) {
+            state.thru.send([0xb0 | channel, cc, value]);
+        }
+        state.thru.send([0xc0 | channel, patch[4], 0]);
+        state.channel = channel;
+        state.patch = patch;
+        state.sink = Some(sink);
+        drop(state);
+        self.reset_sliders();
+        Ok(true)
+    }
+
+    pub fn show(&mut self) {
         self.state.borrow_mut().docked = false;
         self.window.show();
         self.keys.redraw();
         self.chord.redraw();
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sliders_and_hardware_are_captured_on_the_routed_channel() {
+        let (recording, capture) = crate::recording::Recording::virtual_piano();
+        let state = State {
+            channel: 2,
+            capture: Some(capture),
+            ..State::default()
+        };
+        let (send, out) = std::sync::mpsc::channel();
+        state.thru.route(Some(Target::Synth(send)), 2);
+        let time = recording.origin();
+        state.slider([0xe8, 127, 127], time);
+        state.slider([0xb8, 1, 96], time);
+        // Hardware messages arrive already rechannelled by the thru.
+        state.captured(state.thru.play([0x98, 60, 90]), time);
+        state.release_controller(true);
+        assert_eq!(
+            recording
+                .events()
+                .map(|(_, bytes)| bytes)
+                .collect::<Vec<_>>(),
+            [
+                [0xe2, 127, 127],
+                [0xb2, 1, 96],
+                [0x92, 60, 90],
+                [0x82, 60, 0],
+                [0xb2, 1, 0],
+                [0xe2, 0, 64],
+            ]
+        );
+        assert_eq!(out.try_iter().count(), 6);
+    }
 
     #[test]
     fn live_chord_combines_mouse_and_keyboard_and_clears_on_release() {

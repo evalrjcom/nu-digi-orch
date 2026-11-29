@@ -22,10 +22,18 @@ jobs:
           - runner: windows-2022
             platform: windows-x64
             binary: nu-digi-orch.exe
+          # MSVC with the C runtime linked in: runs without the VC++ Redistributable.
+          - runner: windows-2022
+            platform: windows-x64-msvc-static
+            binary: nu-digi-orch.exe
+            rustflags: -C target-feature=+crt-static
           - runner: macos-15
             platform: macos-arm64
             binary: nu-digi-orch
     runs-on: ${{ matrix.runner }}
+    env:
+      # Empty for the default builds; the cmake crate builds FLTK with /MT under crt-static.
+      RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build dependencies
@@ -40,10 +48,50 @@ jobs:
           rustup component add rustfmt clippy
           rustc --version
           cmake --version
+      - name: Build bundled FLTK with the static MSVC runtime
+        if: matrix.rustflags != ''
+        shell: bash
+        # fltk-sys 1.5.22 under crt-static still compiles FLTK for the DLL runtime (/MD):
+        # cfltk sets the invalid "MultiThreadedRelease", and FLTK's options.cmake then
+        # forces "...DLL" (FLTK_MSVC_RUNTIME_DLL defaults ON). Rust's crt-static always
+        # links the release static CRT (libcmt), so pin both to "MultiThreaded" (/MT).
+        run: |
+          cargo fetch --locked
+          cargo metadata --locked --format-version 1 > metadata.json
+          python - <<'PY'
+          import json, pathlib
+          meta = json.load(open("metadata.json", encoding="utf-8"))
+          package = next(p for p in meta["packages"] if p["name"] == "fltk-sys")
+          root = pathlib.Path(package["manifest_path"]).parent / "cfltk"
+          edits = {
+              root / "CMakeLists.txt": ["MultiThreaded$<$<CONFIG:Release>:Release>"],
+              root / "fltk" / "CMake" / "options.cmake": [
+                  "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL",
+                  "MultiThreaded$<$<CONFIG:Debug>:Debug>",
+              ],
+          }
+          for path, values in edits.items():
+              text = path.read_text(encoding="utf-8")
+              for value in values:
+                  text = text.replace(f'"{value}"', '"MultiThreaded"')
+              path.write_text(text, encoding="utf-8")
+              assert "CONFIG:" not in text.split("CMAKE_MSVC_RUNTIME_LIBRARY", 1)[1].split(")", 1)[0], path
+              print("Pinned static runtime in", path)
+          PY
+          rm metadata.json
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - name: Verify the static build needs no MSVC runtime DLLs
+        if: matrix.rustflags != ''
+        shell: bash
+        run: |
+          if grep -aiqE 'vcruntime[0-9]*\.dll|msvcp[0-9]*\.dll|api-ms-win-crt-' "target/release/${{ matrix.binary }}"; then
+            echo "::error::The static build still imports the MSVC runtime."
+            exit 1
+          fi
+          echo "No VC++ runtime DLL imports found."
       - name: Package executable and README
         shell: bash
         run: |

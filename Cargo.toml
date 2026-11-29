@@ -1,8 +1,8 @@
 [package]
 name = "nu-digi-orch"
-version = "0.9.3"
+version = "0.10.0"
 edition = "2021"
-description = "Lightweight MIDI composer and SoundFont player"
+description = "Lightweight MIDI composer and audio arranger with SoundFont playback"
 
 [dependencies]
 fltk = { version = "=1.5.22", features = ["no-pango", "no-gdiplus"] }
