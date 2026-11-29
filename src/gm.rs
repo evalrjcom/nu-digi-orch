@@ -131,7 +131,9 @@ const INSTRUMENTS: [&str; 128] = [
 ];
 
 pub(super) fn instrument(track: &crate::song::Track) -> &'static str {
-    if !track.has_midi() {
+    if track.is_audio() {
+        "ORC Audio"
+    } else if !track.has_midi() {
         "—"
     } else if track.channel == 9 {
         "Drum Kit"
