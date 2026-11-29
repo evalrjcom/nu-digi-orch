@@ -73,7 +73,11 @@ For longer songs, set **First beat** to move horizontally and **Top key** to cha
 
 ### Digital Orchestrator import
 
-**File → Open MIDI** accepts standard MIDI (`.mid`, `.midi`), RIFF MIDI (`.rmi`), and Voyetra Digital Orchestrator (`.orc`) files with an embedded RIFF MIDI sequence. ORC import brings in the MIDI arrangement, including note and patch events. Embedded audio and Voyetra-specific project settings are excluded. Save the imported arrangement as a separate `.mid` file. Voyetra track patch metadata is restored as standard GM program changes when the track has no explicit startup program.
+**File → Open MIDI** accepts standard MIDI (`.mid`, `.midi`), RIFF MIDI (`.rmi`), and Voyetra Digital Orchestrator (`.orc`) files with an embedded RIFF MIDI sequence. ORC import brings in the MIDI arrangement, including note and patch events. Voyetra track patch metadata is restored as standard GM program changes when the track has no explicit startup program.
+
+When an ORC contains an embedded WAVE form, its audio is placed where Digital Orchestrator played it. The private `voyl` chunk divides the audio pool into blocks and stores, for each audio track, the sequence of silences and blocks from the start of the song. The importer reads that table and puts each clip on its designated audio track (such as *Clean Gtr* or *Lead Gtr*) at its recorded time, to the sample. Blocks that continue one recording become one clip. If the file has more audio lanes than audio tracks, the extra lanes get **ORC audio lane N** tracks. Each lane's ORC volume and pan carry over to the track's **Vol** and **Pan**. If the placement table cannot be read, the whole pool goes on one **ORC audio pool** track at the start and the status line says so.
+
+Audio lanes show a waveform overview in the track view and play, export to WAV, and export as stems through the software output. They do not need a SoundFont, although MIDI tracks still do. External MIDI outputs play only the MIDI. Audio lanes are read-only: notes, programs and channels cannot be set on them, and their clips keep their tick positions if you change the tempo. **Save MIDI** writes the MIDI arrangement only, so save it as a separate `.mid` and keep the original `.orc` for its audio. `--render` also renders an ORC's audio lanes.
 
 ## Sound Blaster and MIDI routing
 

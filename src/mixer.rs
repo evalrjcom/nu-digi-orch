@@ -119,14 +119,12 @@ pub(super) fn paint(f: &Frame, m: &Model) {
             &format!("{:02}  {}", n + 1, t.name()),
             TEXT,
         );
-        label(
-            x,
-            y + 27,
-            w,
-            17,
-            &format!("Ch {}   Pgm {}", t.channel + 1, t.setting(None)),
-            SUBTLE,
-        );
+        let channel = if t.is_audio() {
+            "Audio".to_string()
+        } else {
+            format!("Ch {}   Pgm {}", t.channel + 1, t.setting(None))
+        };
+        label(x, y + 27, w, 17, &channel, SUBTLE);
         draw::set_font(Font::Helvetica, 11);
         label(x, y + 43, w, 16, gm::resolved(t, m.font.as_deref()), TEXT);
         draw::set_font(Font::Helvetica, 13);

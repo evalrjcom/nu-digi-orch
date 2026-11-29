@@ -13,7 +13,7 @@ pub struct Bus {
 impl Default for Bus {
     fn default() -> Self {
         Self {
-            settings: AtomicU32::new(u32::from_le_bytes([12, 12, 100, 0])),
+            settings: AtomicU32::new(u32::from_le_bytes([12, 12, 100, 64])),
             meter: AtomicU32::new(0),
             fx: AtomicU32::new(0),
         }
@@ -29,10 +29,17 @@ impl Bus {
                 (bass.clamp(-12, 12) + 12) as u8,
                 (treble.clamp(-12, 12) + 12) as u8,
                 gain.min(127),
-                0,
+                // Byte 3 is the audio-lane pan (64 = centre); keep it across EQ edits.
+                self.get()[3],
             ]),
             Ordering::Relaxed,
         );
+    }
+    pub fn set_pan(&self, pan: u8) {
+        let mut settings = self.get();
+        settings[3] = pan.min(127);
+        self.settings
+            .store(u32::from_le_bytes(settings), Ordering::Relaxed);
     }
     pub fn snapshot(&self) -> Self {
         Self {

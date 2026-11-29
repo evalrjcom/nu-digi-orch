@@ -333,13 +333,16 @@ impl Keyboard {
         if self.state.borrow().stream.is_none() {
             let channel = track.channel;
             let timeline = song::Timeline {
+                clips: vec![],
+                audio_tracks: vec![],
                 instrument_tracks: vec![0],
                 buses: vec![Arc::new(track.bus.snapshot())],
                 packets: vec![],
                 duration: 86_400_000_000,
             };
             // Keep audition voices separate from the song's transport and export.
-            let stream = audio::Playback::software(font, timeline, true, device, levels, true)?;
+            let stream =
+                audio::Playback::software(Some(font), timeline, true, device, levels, true)?;
             let sender = stream
                 .notes
                 .as_ref()

@@ -7,11 +7,13 @@ mod gm;
 mod harmony;
 mod keyboard;
 mod mixer;
+mod orc;
 mod piano;
 mod recording;
 mod rhythm;
 mod song;
 mod track_view;
+mod wave;
 mod wizard;
 
 use fltk::{
@@ -44,8 +46,6 @@ const SCROLL: i32 = 16;
 const ROWS: i32 = 24;
 const BEATS: u64 = 16;
 const BG: Color = Color::from_rgb(20, 25, 36);
-const RIFF_IMPORT_STATUS: &str =
-    "Imported MIDI arrangement only. Embedded audio and Voyetra project settings are excluded.";
 const PANEL: Color = Color::from_rgb(27, 34, 49);
 const TEXT: Color = Color::from_rgb(224, 232, 243);
 const SUBTLE: Color = Color::from_rgb(156, 174, 198);
@@ -306,11 +306,12 @@ impl Model {
         self.high_key = 83;
         self.fit_pitch();
     }
-    fn open(&mut self, path: PathBuf) -> song::Result<bool> {
-        let (song, riff) = Song::import(&path)?;
+    /// Opens MIDI/RMI/ORC; an ORC's embedded audio is placed on its audio lanes.
+    fn open(&mut self, path: PathBuf) -> song::Result<String> {
+        let (song, riff, status) = Song::open_arrangement(&path)?;
         self.replace(song, Some(path), false);
         self.imported_riff = riff;
-        Ok(riff)
+        Ok(status)
     }
     fn fit_pitch(&mut self) {
         self.cache_music();
@@ -1535,6 +1536,8 @@ fn live_edit(model: &mut Model, messages: Vec<song::Packet>, rebuild: bool) {
     let mut messages = messages;
     if rebuild && position > 0 {
         let mut chase = song::Timeline {
+            clips: vec![],
+            audio_tracks: vec![],
             instrument_tracks: vec![],
             buses: timeline.buses.clone(),
             packets: timeline
@@ -1604,6 +1607,26 @@ fn apply(
     model: &mut Model,
     background: &std::sync::mpsc::Sender<String>,
 ) -> song::Result<bool> {
+    // Audio lanes hold clips only; keep note entry and MIDI takes on MIDI tracks.
+    if model
+        .song
+        .tracks
+        .get(model.track)
+        .is_some_and(song::Track::is_audio)
+        && matches!(
+            action,
+            Action::ApplyNote
+                | Action::SnapNote
+                | Action::CommitPattern
+                | Action::PaintLane(..)
+                | Action::RollGesture(..)
+                | Action::PasteNotes
+                | Action::DuplicateNotes
+                | Action::RecordSelected
+        )
+    {
+        return Err("Select a MIDI track to edit or record notes.".into());
+    }
     if model.recording.is_some()
         && !matches!(
             action,
@@ -1822,7 +1845,8 @@ fn apply(
                 model.pattern.clear();
                 model.selected.clear();
                 model.fit_pitch();
-                if edit_notes {
+                // Audio lanes have no notes to edit; stay in the track view.
+                if edit_notes && !model.song.tracks[index].is_audio() {
                     model.track_view = false;
                     model.tracks_only = false;
                 }
@@ -1859,12 +1883,8 @@ fn apply(
                             "Open MIDI",
                             "MIDI and Digital Orchestrator\t*.{mid,midi,rmi,orc}",
                         ) {
-                            let riff = model.open(path)?;
-                            ui.status.set_label(if riff {
-                                RIFF_IMPORT_STATUS
-                            } else {
-                                "MIDI opened."
-                            });
+                            let status = model.open(path)?;
+                            ui.status.set_label(&status);
                         }
                     }
                 }
@@ -1893,7 +1913,12 @@ fn apply(
                 model.path = Some(path);
                 model.imported_riff = false;
                 model.dirty = false;
-                ui.status.set_label("MIDI saved.");
+                ui.status
+                    .set_label(if model.song.tracks.iter().any(song::Track::is_audio) {
+                        "MIDI saved. ORC audio clips stay in the original .orc file."
+                    } else {
+                        "MIDI saved."
+                    });
             }
         }
         Action::ExportStems => {
@@ -1905,10 +1930,8 @@ fn apply(
                 "Choose a folder for WAV stems",
                 "",
             ) {
-                let font = model
-                    .font
-                    .clone()
-                    .ok_or("Load an SF2 SoundFont to export stems.")?;
+                // Audio lanes render without a SoundFont; export_stems checks MIDI tracks.
+                let font = model.font.clone();
                 let mut timeline = model.song.timeline();
                 timeline.buses = timeline
                     .buses
@@ -1920,8 +1943,12 @@ fn apply(
                 std::thread::Builder::new()
                     .name("stem-export".into())
                     .spawn(move || {
-                        let status = match audio::export_stems(&directory, &font, timeline, &names)
-                        {
+                        let status = match audio::export_stems(
+                            &directory,
+                            font.as_ref(),
+                            timeline,
+                            &names,
+                        ) {
                             Ok((folder, count)) => {
                                 format!("Exported {count} stems to {}", folder.display())
                             }
@@ -1938,15 +1965,14 @@ fn apply(
             if model.export_in_progress {
                 return Err("A WAV export is already running.".into());
             }
-            let font = Arc::clone(
-                model
-                    .font
-                    .as_ref()
-                    .ok_or("Load an SF2 SoundFont before exporting WAV.")?,
-            );
+            let font = model.font.clone();
+            let timeline = model.song.timeline();
+            if font.is_none() && timeline.packets.iter().any(|p| p.bytes[0] & 0xf0 == 0x90) {
+                return Err("Load an SF2 SoundFont before exporting WAV.".into());
+            }
             if let Some(path) = browse_save("Export WAV", "Wave audio\t*.wav", "wav") {
                 let levels = Arc::new(model.effects.snapshot());
-                let mut timeline = model.song.timeline();
+                let mut timeline = timeline;
                 timeline.buses = timeline
                     .buses
                     .iter()
@@ -1956,7 +1982,8 @@ fn apply(
                 std::thread::Builder::new()
                     .name("wav-export".into())
                     .spawn(move || {
-                        let status = match audio::export_wav(&path, &font, timeline, levels) {
+                        let status = match audio::export_wav(&path, font.as_ref(), timeline, levels)
+                        {
                             Ok(()) => format!("Exported {}", path.display()),
                             Err(error) => format!("Could not export WAV: {error}"),
                         };
@@ -1987,7 +2014,7 @@ fn apply(
             model.column = col;
             return apply(Action::Lane(index, false), ui, model, background);
         }
-        Action::Cell(index, 3) => {
+        Action::Cell(index, 3) if !model.song.tracks[index].is_audio() => {
             apply(Action::Lane(index, false), ui, model, background)?;
             return apply(Action::BrowsePresets, ui, model, background);
         }
@@ -1995,6 +2022,10 @@ fn apply(
         | Action::Cell(index, col)
         | Action::Step(index, col, _) => {
             let track = &model.song.tracks[index];
+            if track.is_audio() && (2..=4).contains(&col) {
+                // Channel, program and bank do not apply to audio lanes.
+                return Ok(true);
+            }
             model.column = col;
             let values = track_view::values(index, track);
             let input = if let Action::MixerValue(_, _, v) = action {
@@ -2039,7 +2070,20 @@ fn apply(
                 2 => track.set_channel(value - 1),
                 3 => track.set_setting(None, value),
                 4 => track.set_setting(Some(0), value),
+                // Audio lanes mix through their bus. Replace the bus rather than mutating it
+                // so the undo snapshot keeps the previous volume and pan.
+                5 if track.is_audio() => {
+                    let [bass, treble, ..] = track.bus.get();
+                    let bus = track.bus.snapshot();
+                    bus.set(bass as i8 - 12, treble as i8 - 12, value);
+                    track.bus = Arc::new(bus);
+                }
                 5 => track.set_setting(Some(7), value),
+                6 if track.is_audio() => {
+                    let bus = track.bus.snapshot();
+                    bus.set_pan(value);
+                    track.bus = Arc::new(bus);
+                }
                 6 => track.set_setting(Some(10), value),
                 7 => track.mute = !track.mute,
                 8 => track.solo = !track.solo,
@@ -2047,6 +2091,7 @@ fn apply(
             }
             let channel = track.channel;
             let messages = match col {
+                _ if track.is_audio() => Vec::new(),
                 3 => vec![mixer_message(index, channel, None, value)],
                 4 => vec![
                     mixer_message(index, channel, Some(0), value),
@@ -2057,11 +2102,16 @@ fn apply(
                 _ => Vec::new(),
             };
             if col != 1 {
-                live_edit(model, messages, matches!(col, 2 | 7 | 8));
+                // The rebuilt timeline carries an audio lane's replaced bus to playback.
+                let audio = model.song.tracks[index].is_audio();
+                live_edit(model, messages, matches!(col, 2 | 7 | 8) || audio);
             }
             model.fit_pitch();
         }
         Action::BrowsePresets => {
+            if model.song.tracks[model.track].is_audio() {
+                return Err("Select a MIDI track to change its instrument.".into());
+            }
             if model.font.is_none() {
                 apply(Action::LoadFont, ui, model, background)?;
             }
@@ -2099,6 +2149,9 @@ fn apply(
             }
         }
         Action::Preset => {
+            if model.song.tracks[model.track].is_audio() {
+                return Err("Select a MIDI track to change its instrument.".into());
+            }
             if let Some(&(bank, program)) = ui
                 .presets
                 .get(ui.preset.value().saturating_sub(1) as usize)
@@ -2267,9 +2320,12 @@ fn apply(
                 timeline.duration = tick_time(&clock, u64::from(model.song.ppq) * 16, u64::MAX);
             }
             rhythm::append(&mut timeline, &model.song, model.click);
-            if (timeline.packets.is_empty() && model.record_lead == 0) || timeline.duration == 0 {
-                return Err("Add notes to an audible track before playing.".into());
+            if (timeline.packets.is_empty() && timeline.clips.is_empty() && model.record_lead == 0)
+                || timeline.duration == 0
+            {
+                return Err("Add notes or audio to an audible track before playing.".into());
             }
+            let has_audio = !timeline.clips.is_empty();
             model.playback = None;
             model.tick_at_time = Box::new(model.song.tempo_clock());
             model.duration_micros = timeline.duration;
@@ -2298,10 +2354,14 @@ fn apply(
                     .ok_or("Refresh MIDI outputs and choose a device.")?;
                 audio::Playback::hardware(port.port.clone(), timeline, looping)?
             } else {
-                let font = model
-                    .font
-                    .as_ref()
-                    .ok_or("Choose Load SF2 to load a SoundFont, or select a MIDI output.")?;
+                // An ORC's audio lanes play without a SoundFont; notes still need one.
+                let has_notes = timeline.packets.iter().any(|p| p.bytes[0] & 0xf0 == 0x90);
+                let font = model.font.as_ref();
+                if font.is_none() && (has_notes || !has_audio) {
+                    return Err(
+                        "Choose Load SF2 to load a SoundFont, or select a MIDI output.".into(),
+                    );
+                }
                 let index = ui.audio_device.value();
                 let device = if index > 0 {
                     model.sound_devices.get((index - 1) as usize)
@@ -2318,7 +2378,13 @@ fn apply(
                 )?
             });
             model.playhead = model.cue;
-            ui.status.set_label("Playing");
+            ui.status.set_label(
+                if has_audio && model.playback.as_ref().is_some_and(|p| !p.is_software()) {
+                    "Playing. Audio lanes sound only with the SoundFont output."
+                } else {
+                    "Playing"
+                },
+            );
         }
         Action::Record | Action::RecordSelected => {
             let into_track = matches!(action, Action::RecordSelected);
@@ -2711,8 +2777,7 @@ fn main() {
         let mut model = model.borrow_mut();
         if let Some(path) = arguments.first().map(PathBuf::from) {
             match model.open(path) {
-                Ok(true) => ui.status.set_label(RIFF_IMPORT_STATUS),
-                Ok(false) => {}
+                Ok(status) => ui.status.set_label(&status),
                 Err(error) => ui.status.set_label(&format!("Couldn't open MIDI: {error}")),
             }
         }
@@ -2840,9 +2905,16 @@ fn run_command(arguments: &[OsString]) -> song::Result<()> {
         }
         [command, output] if command == "--demo-midi" => Song::demo().save(Path::new(output)),
         [command, input, font, output] if command == "--render" => {
-            let song = Song::open(Path::new(input))?;
+            // ORC input renders its embedded audio lanes along with the MIDI.
+            let (song, _, status) = Song::open_arrangement(Path::new(input))?;
+            eprintln!("{status}");
             let font = audio::load_font(Path::new(font))?;
-            audio::export_wav(Path::new(output), &font, song.timeline(), Arc::default())
+            audio::export_wav(
+                Path::new(output),
+                Some(&font),
+                song.timeline(),
+                Arc::default(),
+            )
         }
         _ => Err("Invalid command. Run with --help for usage.".into()),
     }

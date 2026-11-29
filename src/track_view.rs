@@ -17,7 +17,7 @@ pub(super) const HEADERS: [&str; 10] = [
     "Instrument",
 ];
 pub(super) fn values(i: usize, t: &song::Track) -> [String; 10] {
-    [
+    let mut labels = [
         (i + 1).to_string(),
         t.name(),
         (t.channel + 1).to_string(),
@@ -28,7 +28,18 @@ pub(super) fn values(i: usize, t: &song::Track) -> [String; 10] {
         if t.mute { "M" } else { "·" }.into(),
         if t.solo { "S" } else { "·" }.into(),
         gm::instrument(t).into(),
-    ]
+    ];
+    if t.is_audio() {
+        // Audio lanes have no MIDI channel, program or bank.
+        labels[2..=4].fill("—".into());
+    }
+    labels
+}
+
+/// Last tick (exclusive) a clip sounds at under the song's tempo map.
+fn clip_end(clip: &wave::Clip, clock: &dyn Fn(u64) -> Tick) -> Tick {
+    let start = tick_time(clock, clip.start, u64::MAX);
+    clock(start.saturating_add(clip.length())).saturating_add(1)
 }
 fn cells(x: i32, y: i32, labels: impl IntoIterator<Item = impl AsRef<str>>) {
     for (i, label) in labels.into_iter().enumerate() {
@@ -148,6 +159,13 @@ pub(super) fn draw_tracks(frame: &Frame, model: &Model) {
     let first = first_lane(frame, model);
     let visible = ((h - RULER + LANE - 1) / LANE) as usize;
     let solo = model.song.tracks.iter().any(|track| track.solo);
+    // Build the tempo clock once per redraw, and only when there is audio to place.
+    let clock = model
+        .song
+        .tracks
+        .iter()
+        .any(song::Track::is_audio)
+        .then(|| model.song.tempo_clock());
     for (row, track) in model
         .song
         .tracks
@@ -179,7 +197,12 @@ pub(super) fn draw_tracks(frame: &Frame, model: &Model) {
         let mut labels = values(index, track);
         labels[9] = gm::resolved(track, model.font.as_deref()).into();
         cells(x, top, labels);
-        for right in &OFFSETS[3..=7] {
+        let arrows = if track.is_audio() {
+            &OFFSETS[6..=7]
+        } else {
+            &OFFSETS[3..=7]
+        };
+        for right in arrows {
             let cx = x + right - 6;
             draw::draw_polygon(cx - 3, top + 9, cx + 3, top + 9, cx, top + 5);
             draw::draw_polygon(cx - 3, top + 15, cx + 3, top + 15, cx, top + 19);
@@ -189,6 +212,31 @@ pub(super) fn draw_tracks(frame: &Frame, model: &Model) {
         } else {
             color
         };
+        if let Some(clock) = &clock {
+            for clip in &track.clips {
+                let stop = clip_end(clip, clock);
+                if clip.start >= end || stop <= start {
+                    continue;
+                }
+                let a = pos(clip.start.max(start));
+                let b = pos(stop.min(end)).max(a + 1);
+                draw::set_draw_color(ink);
+                draw::draw_rect(a, top + 3, b - a, LANE - 6);
+                // Waveform overview from the pool's 256-frame peaks.
+                let begin = clip.start.max(start) - clip.start;
+                let shown = stop.min(end) - clip.start - begin;
+                for px in a..b {
+                    let tick = begin + shown * (px - a) as u64 / (b - a) as u64;
+                    let frame = u128::from(tick) * u128::from(clip.edit.last - clip.edit.first)
+                        / u128::from(stop - clip.start);
+                    let peak_index = (u128::from(clip.edit.first) + frame) as usize / 256;
+                    let peaks = &clip.wave.peaks;
+                    let peak = peaks[peak_index.min(peaks.len().saturating_sub(1))];
+                    let height = (peak.min(1.) * 10.).ceil() as i32;
+                    draw::draw_line(px, top + LANE / 2 - height, px, top + LANE / 2 + height);
+                }
+            }
+        }
         for note in &model.lanes[index] {
             let stop = note.end.max(note.start + 1);
             if note.start >= end || stop <= start {

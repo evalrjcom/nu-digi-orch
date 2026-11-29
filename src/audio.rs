@@ -129,6 +129,8 @@ struct Renderer {
     levels: Arc<crate::effects::Levels>,
     meter_master: bool,
     stems: Vec<Stem>,
+    /// One filter and effect rack per audio lane (ORC audio clips).
+    audio_buses: Vec<AudioBus>,
     master: crate::bus::Filter,
     timeline: Timeline,
     index: usize,
@@ -137,7 +139,70 @@ struct Renderer {
     release_frame: u64,
     end_frame: u64,
     released: bool,
+    has_notes: bool,
     looping: bool,
+}
+
+struct AudioBus {
+    track: usize,
+    filter: crate::bus::Filter,
+    rack: crate::effects::Rack,
+}
+
+fn audio_buses(timeline: &Timeline, rate: u32) -> Vec<AudioBus> {
+    timeline
+        .audio_tracks
+        .iter()
+        .map(|&track| AudioBus {
+            track,
+            filter: crate::bus::Filter::new(rate),
+            rack: crate::effects::Rack::new(rate),
+        })
+        .collect()
+}
+
+fn has_note_packets(timeline: &Timeline) -> bool {
+    timeline
+        .packets
+        .iter()
+        .any(|packet| packet.bytes[0] & 0xf0 == 0x90 && packet.bytes[2] > 0)
+}
+
+/// Adds the audio clips of `track` that overlap `[frame, frame + n)` into `a`/`b`.
+/// Clips are resampled to the output rate by linear interpolation.
+fn mix_clips(
+    clips: &[crate::wave::PlaybackClip],
+    track: usize,
+    frame: u64,
+    rate: u32,
+    a: &mut [f32],
+    b: &mut [f32],
+) {
+    let n = a.len();
+    let rate = f64::from(rate);
+    let time = frame as f64 / rate;
+    for clip in clips.iter().filter(|clip| clip.track == track) {
+        let offset = time - clip.micros as f64 / 1_000_000.;
+        let length = f64::from(clip.edit.last - clip.edit.first);
+        let source_rate = f64::from(clip.wave.rate);
+        // Skip clips entirely before or after this block.
+        if offset + n as f64 / rate <= 0. || offset * source_rate >= length {
+            continue;
+        }
+        let start = offset * source_rate;
+        let step = source_rate / rate;
+        for i in 0..n {
+            let position = start + i as f64 * step;
+            if (0.0..length).contains(&position) {
+                let source =
+                    (position + f64::from(clip.edit.first)).min(f64::from(clip.edit.last - 1));
+                let [l, r] = clip.wave.sample(source);
+                let gain = clip.edit.level(position);
+                a[i] += l * gain;
+                b[i] += r * gain;
+            }
+        }
+    }
 }
 
 fn frames(micros: u64, rate: u32) -> u64 {
@@ -145,11 +210,12 @@ fn frames(micros: u64, rate: u32) -> u64 {
 }
 
 // Playback and export share the release window so wet tails sound the same.
-fn render_end(release: u64, rate: u32, looping: bool, wet: bool) -> u64 {
+// Without notes there are no synth releases to wait for, only effect tails.
+fn render_end(release: u64, rate: u32, looping: bool, wet: bool, has_notes: bool) -> u64 {
     release.saturating_add(if looping {
         0
     } else {
-        u64::from(rate) * if wet { 4 } else { 1 }
+        u64::from(rate) * if wet { 4 } else { u64::from(has_notes) }
     })
 }
 
@@ -160,7 +226,7 @@ fn is_track_local(status: u8, controller: u8) -> bool {
 
 impl Renderer {
     fn new(
-        font: &Arc<SoundFont>,
+        font: Option<&Arc<SoundFont>>,
         timeline: Timeline,
         rate: u32,
         looping: bool,
@@ -169,7 +235,16 @@ impl Renderer {
         let mut settings = SynthesizerSettings::new(rate as i32);
         settings.block_size = 32;
         let mut stems = Vec::new();
-        for &track in &timeline.instrument_tracks {
+        let has_notes = has_note_packets(&timeline);
+        // ORC audio plays without a SoundFont; MIDI notes still need one.
+        if font.is_none() && has_notes {
+            return Err("Load an SF2 SoundFont to play the MIDI tracks.".into());
+        }
+        for (&track, font) in timeline
+            .instrument_tracks
+            .iter()
+            .zip(font.into_iter().cycle())
+        {
             {
                 stems.push(Stem {
                     synth: Synthesizer::new(font, &settings)?,
@@ -186,8 +261,10 @@ impl Renderer {
             rate,
             looping,
             levels.get() != [0; 3] || timeline.buses.iter().any(|bus| bus.effects() != [0; 3]),
+            has_notes,
         );
         Ok(Self {
+            audio_buses: audio_buses(&timeline, rate),
             rack: crate::effects::Rack::new(rate),
             levels,
             meter_master: true,
@@ -200,6 +277,7 @@ impl Renderer {
             release_frame,
             end_frame,
             released: false,
+            has_notes,
             looping,
         })
     }
@@ -222,20 +300,40 @@ impl Renderer {
         }
     }
 
+    fn update_end(&mut self) {
+        self.end_frame = render_end(
+            self.release_frame,
+            self.rate,
+            self.looping,
+            self.levels.get() != [0; 3]
+                || self
+                    .timeline
+                    .buses
+                    .iter()
+                    .any(|bus| bus.effects() != [0; 3]),
+            self.has_notes,
+        );
+    }
+
+    /// Applies a rebuilt timeline from a live edit, keeping lane filter state when the
+    /// set of audio lanes is unchanged.
+    fn replace_timeline(&mut self, timeline: Timeline) {
+        let same_lanes = self
+            .audio_buses
+            .iter()
+            .map(|bus| bus.track)
+            .eq(timeline.audio_tracks.iter().copied());
+        if !same_lanes {
+            self.audio_buses = audio_buses(&timeline, self.rate);
+        }
+        self.has_notes |= has_note_packets(&timeline);
+        self.timeline = timeline;
+    }
+
     fn render(&mut self, mut left: &mut [f32], mut right: &mut [f32]) {
         // Capture live effect changes while the song is still playing.
         if !self.released {
-            self.end_frame = render_end(
-                self.release_frame,
-                self.rate,
-                self.looping,
-                self.levels.get() != [0; 3]
-                    || self
-                        .timeline
-                        .buses
-                        .iter()
-                        .any(|bus| bus.effects() != [0; 3]),
-            );
+            self.update_end();
         }
         while !left.is_empty() {
             if self.looping && self.frame >= self.end_frame {
@@ -287,17 +385,60 @@ impl Renderer {
             out_left.fill(0.);
             out_right.fill(0.);
             for stem in &mut self.stems {
+                // A live edit can remove a track before the stream restarts.
+                let Some(bus) = self.timeline.buses.get(stem.track) else {
+                    continue;
+                };
                 for (l, r) in out_left.chunks_mut(256).zip(out_right.chunks_mut(256)) {
                     let mut a = [0.; 256];
                     let mut b = [0.; 256];
                     let n = l.len();
                     stem.synth.render(&mut a[..n], &mut b[..n]);
-                    let bus = &self.timeline.buses[stem.track];
                     let effects = bus.effects();
                     if effects != [0; 3] {
                         stem.rack.process(&mut a[..n], &mut b[..n], effects);
                     }
                     bus.set_meter(stem.filter.process(&mut a[..n], &mut b[..n], bus));
+                    for i in 0..n {
+                        l[i] += a[i];
+                        r[i] += b[i];
+                    }
+                }
+            }
+            for lane in &mut self.audio_buses {
+                // A live edit can remove a track; never index past the current buses.
+                let Some(bus) = self.timeline.buses.get(lane.track) else {
+                    continue;
+                };
+                let effects = bus.effects();
+                let pan = f32::from(bus.get()[3]);
+                let left_gain = ((127. - pan) / 63.).min(1.);
+                let right_gain = (pan / 64.).min(1.);
+                for (block, (l, r)) in out_left
+                    .chunks_mut(256)
+                    .zip(out_right.chunks_mut(256))
+                    .enumerate()
+                {
+                    let mut a = [0.; 256];
+                    let mut b = [0.; 256];
+                    let n = l.len();
+                    let frame = self.frame + (block * 256) as u64;
+                    mix_clips(
+                        &self.timeline.clips,
+                        lane.track,
+                        frame,
+                        self.rate,
+                        &mut a[..n],
+                        &mut b[..n],
+                    );
+                    if effects != [0; 3] {
+                        lane.rack.process(&mut a[..n], &mut b[..n], effects);
+                    }
+                    for i in 0..n {
+                        a[i] *= left_gain;
+                        b[i] *= right_gain;
+                    }
+                    bus.set_meter(lane.filter.process(&mut a[..n], &mut b[..n], bus));
                     for i in 0..n {
                         l[i] += a[i];
                         r[i] += b[i];
@@ -322,7 +463,7 @@ impl Playback {
     }
 
     pub fn software(
-        font: &Arc<SoundFont>,
+        font: Option<&Arc<SoundFont>>,
         timeline: Timeline,
         looping: bool,
         output: Option<&SoundDevice>,
@@ -380,23 +521,13 @@ impl Playback {
                             for packet in update.messages {
                                 Renderer::dispatch(&mut renderer.stems, packet);
                             }
-                            renderer.timeline = update.timeline;
+                            renderer.replace_timeline(update.timeline);
                             renderer.index = renderer.timeline.packets.partition_point(|p| {
                                 frames(p.micros, renderer.rate) < renderer.frame
                             });
                             renderer.release_frame =
                                 frames(renderer.timeline.duration, renderer.rate).max(1);
-                            renderer.end_frame = render_end(
-                                renderer.release_frame,
-                                renderer.rate,
-                                renderer.looping,
-                                renderer.levels.get() != [0; 3]
-                                    || renderer
-                                        .timeline
-                                        .buses
-                                        .iter()
-                                        .any(|bus| bus.effects() != [0; 3]),
-                            );
+                            renderer.update_end();
                         }
                         let mut left = [0.0; 256];
                         let mut right = [0.0; 256];
@@ -560,7 +691,7 @@ impl Playback {
 
 pub fn export_wav(
     path: &Path,
-    font: &Arc<SoundFont>,
+    font: Option<&Arc<SoundFont>>,
     timeline: Timeline,
     levels: Arc<crate::effects::Levels>,
 ) -> Result<()> {
@@ -571,7 +702,7 @@ pub fn export_wav(
 
 pub fn export_stems(
     directory: &Path,
-    font: &Arc<SoundFont>,
+    font: Option<&Arc<SoundFont>>,
     timeline: Timeline,
     names: &[String],
 ) -> Result<(std::path::PathBuf, usize)> {
@@ -582,9 +713,13 @@ pub fn export_stems(
             midi.insert(packet.track);
         }
     }
-    let tracks = midi;
+    if font.is_none() && !midi.is_empty() {
+        return Err("Load an SF2 SoundFont to export MIDI stems.".into());
+    }
+    let mut tracks = midi.clone();
+    tracks.extend(timeline.clips.iter().map(|clip| clip.track));
     if tracks.is_empty() {
-        return Err("There are no audible MIDI notes to export.".into());
+        return Err("There are no audible MIDI notes or audio clips to export.".into());
     }
     let common_frames = render_end(
         frames(timeline.duration, rate).max(1),
@@ -593,6 +728,7 @@ pub fn export_stems(
         tracks
             .iter()
             .any(|&track| timeline.buses[track].effects() != [0; 3]),
+        !midi.is_empty(),
     );
 
     // A fresh directory avoids overwrites, and TempDir cleans up failed batches.
@@ -600,12 +736,25 @@ pub fn export_stems(
         .prefix("Stems-")
         .tempdir_in(directory)?;
     for &track in &tracks {
+        let instrument = midi.contains(&track);
+        let clips: Vec<_> = timeline
+            .clips
+            .iter()
+            .filter(|clip| clip.track == track)
+            .cloned()
+            .collect();
         let isolated = Timeline {
-            instrument_tracks: vec![track],
+            audio_tracks: if clips.is_empty() {
+                vec![]
+            } else {
+                vec![track]
+            },
+            clips,
+            instrument_tracks: if instrument { vec![track] } else { vec![] },
             buses: timeline.buses.clone(),
             // Follow the mix renderer's routing. Controller-only tracks can set
             // programs and controllers globally, while notes never cross stems.
-            packets: {
+            packets: if instrument {
                 timeline
                     .packets
                     .iter()
@@ -621,6 +770,8 @@ pub fn export_stems(
                     })
                     .copied()
                     .collect()
+            } else {
+                vec![]
             },
             duration: timeline.duration,
         };
@@ -691,6 +842,77 @@ mod mix_tests {
     use super::*;
     use crate::{effects::Levels, song::Song};
 
+    fn fixture_wave(frames: usize, level: f32) -> Arc<crate::wave::Wave> {
+        Arc::new(crate::wave::Wave {
+            rate: 44_100,
+            samples: vec![[level, level]; frames],
+            peaks: vec![level],
+        })
+    }
+
+    #[test]
+    fn exports_aligned_audio_lane_stems_without_a_soundfont() {
+        use crate::wave::Clip;
+        let mut song = Song::new();
+        song.add_track();
+        song.add_track();
+        let wave = fixture_wave(441, 0.2);
+        song.tracks[0].clips.push(Clip::new(0, wave.clone()));
+        song.tracks[1].clips.push(Clip::new(480, wave.clone()));
+        song.tracks[2].clips.push(Clip::new(0, wave));
+        song.tracks[2].mute = true;
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["same/name".into(), "same/name".into(), "muted".into()];
+        let (folder, count) = export_stems(dir.path(), None, song.timeline(), &names).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+        let samples = |name: &str| {
+            let mut wav = hound::WavReader::open(folder.join(name)).unwrap();
+            assert_eq!(wav.spec().channels, 2);
+            wav.samples::<i16>()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let first = samples("01-same_name.wav");
+        let later = samples("02-same_name.wav");
+        let middle = 22_050 * 2;
+        assert_eq!(first.len(), later.len());
+        assert!(first[..middle].iter().any(|&x| x != 0));
+        assert!(first[middle..].iter().all(|&x| x == 0));
+        assert!(later[..middle].iter().all(|&x| x == 0));
+        assert!(later[middle..].iter().any(|&x| x != 0));
+    }
+
+    #[test]
+    fn midi_export_without_a_soundfont_leaves_no_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(export_stems(dir.path(), None, Song::demo().timeline(), &[]).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn seeking_into_a_clip_resumes_at_the_matching_sample() {
+        use crate::wave::Clip;
+        let mut song = Song::new();
+        // Silent first half, loud second half: a cue in the second half must be loud.
+        let mut samples = vec![[0.0, 0.0]; 44_100];
+        samples.extend(vec![[0.5, 0.5]; 44_100]);
+        let wave = Arc::new(crate::wave::Wave {
+            rate: 44_100,
+            samples,
+            peaks: vec![0.5],
+        });
+        song.tracks[0].clips.push(Clip::new(0, wave));
+        let mut timeline = song.timeline();
+        assert_eq!(timeline.duration, 2_000_000);
+        timeline.seek(1_500_000);
+        let mut renderer = Renderer::new(None, timeline, 44_100, false, Arc::default()).unwrap();
+        let mut left = vec![0.; 256];
+        let mut right = left.clone();
+        renderer.render(&mut left, &mut right);
+        assert!(left.iter().all(|&x| x > 0.1), "{:?}", &left[..4]);
+    }
+
     #[test]
     #[ignore = "requires an SF2 path in NU_DIGI_ORCH_SF2"]
     fn soundfont_track_exports_have_equal_length_and_independent_attacks() {
@@ -700,7 +922,7 @@ mod mix_tests {
         song.tracks[0].add_note(0, 240, 60, 100);
         song.tracks[1].add_note(480, 960, 67, 100);
         let root = tempfile::tempdir().unwrap();
-        let (folder, count) = export_stems(root.path(), &font, song.timeline(), &[]).unwrap();
+        let (folder, count) = export_stems(root.path(), Some(&font), song.timeline(), &[]).unwrap();
         assert_eq!(count, 2);
         let read = |file: &str| {
             hound::WavReader::open(folder.join(file))
@@ -719,10 +941,12 @@ mod mix_tests {
 
     #[test]
     fn tail_matches_playback_and_export() {
-        assert_eq!(render_end(44_100, 44_100, false, false), 88_200);
-        assert_eq!(render_end(44_100, 44_100, false, true), 220_500);
-        assert_eq!(render_end(44_100, 44_100, true, true), 44_100);
-        assert_eq!(render_end(u64::MAX, 44_100, false, true), u64::MAX);
+        assert_eq!(render_end(44_100, 44_100, false, false, true), 88_200);
+        assert_eq!(render_end(44_100, 44_100, false, true, true), 220_500);
+        assert_eq!(render_end(44_100, 44_100, true, true, true), 44_100);
+        assert_eq!(render_end(u64::MAX, 44_100, false, true, true), u64::MAX);
+        // Audio-only arrangements stop at the last sample when dry.
+        assert_eq!(render_end(44_100, 44_100, false, false, false), 44_100);
     }
 
     #[test]
@@ -734,7 +958,7 @@ mod mix_tests {
         let levels = Arc::new(Levels::default());
         let render = |song: &Song| {
             let mut engine =
-                Renderer::new(&font, song.timeline(), 44100, false, levels.clone()).unwrap();
+                Renderer::new(Some(&font), song.timeline(), 44100, false, levels.clone()).unwrap();
             let mut left = vec![0.; 44100];
             let mut right = left.clone();
             engine.render(&mut left, &mut right);

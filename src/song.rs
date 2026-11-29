@@ -60,6 +60,8 @@ impl Event {
 
 #[derive(Clone, Default)]
 pub struct Track {
+    /// Audio clips; a track with clips is an audio lane (ORC embedded audio).
+    pub clips: Vec<crate::wave::Clip>,
     pub bus: std::sync::Arc<crate::bus::Bus>,
     events: Vec<(Tick, Event)>,
     end: Tick,
@@ -94,6 +96,8 @@ pub struct Packet {
     pub len: usize,
 }
 pub struct Timeline {
+    pub clips: Vec<crate::wave::PlaybackClip>,
+    pub audio_tracks: Vec<usize>,
     pub instrument_tracks: Vec<usize>,
     pub buses: Vec<std::sync::Arc<crate::bus::Bus>>,
     pub packets: Vec<Packet>,
@@ -171,6 +175,10 @@ impl Timeline {
         }
         events.append(&mut self.packets);
         self.packets = events;
+        // Clips that began before the cue keep playing from the matching sample.
+        for clip in &mut self.clips {
+            clip.micros -= i128::from(offset);
+        }
         self.duration -= offset;
     }
 }
@@ -440,6 +448,29 @@ impl Track {
         })
     }
 
+    pub fn is_audio(&self) -> bool {
+        !self.clips.is_empty()
+    }
+
+    /// A Voyetra sequencer-specific track setting (`FF 7F 04 03 00 key value`) at tick 0.
+    pub fn orc_setting(&self, key: u8) -> Option<u8> {
+        self.events
+            .iter()
+            .rev()
+            .find_map(|(tick, event)| match event {
+                Event::Text(0x7f, bytes) if *tick == 0 => match bytes.as_slice() {
+                    [0x03, 0x00, k, value] if *k == key => Some(*value),
+                    _ => None,
+                },
+                _ => None,
+            })
+    }
+
+    /// Digital Orchestrator marks its digital-audio lanes with setting 0x14 = 1.
+    pub fn is_orc_audio_lane(&self) -> bool {
+        !self.has_midi() && self.orc_setting(0x14) == Some(1)
+    }
+
     pub fn has_midi(&self) -> bool {
         self.events
             .iter()
@@ -447,6 +478,14 @@ impl Track {
     }
 
     pub fn setting(&self, cc: Option<u8>) -> u8 {
+        if self.is_audio() {
+            // Audio lanes are mixed by their bus, not by MIDI controllers.
+            return match cc {
+                Some(7) => self.bus.get()[2],
+                Some(10) => self.bus.get()[3],
+                _ => 0,
+            };
+        }
         self.setting_event(cc)
             .map(|(_, _, value)| value)
             .or_else(|| {
@@ -657,7 +696,8 @@ impl Song {
     }
 
     pub fn end_tick(&self) -> Tick {
-        self.tracks
+        let midi_end = self
+            .tracks
             .iter()
             .map(|track| {
                 track
@@ -669,7 +709,20 @@ impl Song {
                     .max(track.end)
             })
             .max()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        if self.tracks.iter().all(|track| track.clips.is_empty()) {
+            return midi_end;
+        }
+        let clock = self.tempo_clock();
+        self.tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .map(|clip| {
+                let end =
+                    super::tick_time(&clock, clip.start, u64::MAX).saturating_add(clip.length());
+                clock(end).saturating_add(1)
+            })
+            .fold(midi_end, Tick::max)
     }
 
     pub fn key_map(&self) -> Vec<(Tick, (i8, bool))> {
@@ -818,6 +871,40 @@ impl Song {
         );
     }
 
+    /// Opens MIDI and, for an ORC with an embedded WAVE form, places its audio pool
+    /// on the Voyetra audio lanes recorded in `voyl`. Returns a status line.
+    pub fn open_arrangement(path: &Path) -> Result<(Self, bool, String)> {
+        let (mut song, riff) = Self::import(path)?;
+        if riff
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("orc"))
+        {
+            match crate::wave::Wave::try_orc_pool_with_cache(path) {
+                Ok(Some((wave, voyl))) => {
+                    let status = crate::orc::arrange(&mut song, wave, &voyl);
+                    return Ok((song, riff, status));
+                }
+                Ok(None) => {}
+                // The MIDI is still usable when the audio pool is damaged.
+                Err(error) => {
+                    return Ok((
+                        song,
+                        riff,
+                        format!("Opened MIDI. Embedded WAV could not be decoded: {error}"),
+                    ))
+                }
+            }
+        }
+        let status = if riff {
+            "Imported the RIFF MIDI arrangement."
+        } else {
+            "MIDI opened."
+        };
+        Ok((song, riff, status.into()))
+    }
+
+    #[cfg(test)]
     pub fn open(path: &Path) -> Result<Self> {
         Ok(Self::import(path)?.0)
     }
@@ -1070,11 +1157,39 @@ impl Song {
             }
         }
         elapsed += u128::from(end - previous) * u128::from(tempo);
+        let mut duration = (elapsed / ppq).min(u128::from(u64::MAX)) as u64;
+        let mut clips = Vec::new();
+        let mut audio_tracks = Vec::new();
+        if self.tracks.iter().any(Track::is_audio) {
+            let clock = self.tempo_clock();
+            for (index, track) in self.tracks.iter().enumerate() {
+                if !track.is_audio() {
+                    continue;
+                }
+                audio_tracks.push(index);
+                // Audio lanes follow plain mute/solo; they carry no shared MIDI setup.
+                let audible = !track.mute && (!solo || track.solo);
+                for clip in &track.clips {
+                    let micros = super::tick_time(&clock, clip.start, u64::MAX);
+                    if audible {
+                        duration = duration.max(micros.saturating_add(clip.length()));
+                        clips.push(crate::wave::PlaybackClip {
+                            track: index,
+                            micros: i128::from(micros),
+                            wave: clip.wave.clone(),
+                            edit: clip.edit.clone(),
+                        });
+                    }
+                }
+            }
+        }
         Timeline {
+            clips,
+            audio_tracks,
             instrument_tracks,
             buses: self.tracks.iter().map(|t| t.bus.clone()).collect(),
             packets,
-            duration: (elapsed / ppq).min(u128::from(u64::MAX)) as u64,
+            duration,
         }
     }
 }
@@ -1116,6 +1231,114 @@ fn riff_midi(bytes: &[u8]) -> io::Result<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orc_audio_pool_is_placed_on_its_voyl_lane_and_plays() {
+        // MIDI: a melody track plus a Voyetra audio lane (setting 0x14 = 1, mix 0x08/0x09).
+        let mut song = Song::new();
+        song.tracks[0].add_note(0, 480, 60, 100);
+        song.add_track();
+        let lane = &mut song.tracks[1];
+        lane.rename("Lead Gtr");
+        for (key, value) in [(0x14, 1), (0x08, 64), (0x09, 20)] {
+            lane.events
+                .push((0, Event::Text(0x7f, vec![0x03, 0x00, key, value])));
+        }
+        let midi = song.encode().unwrap();
+        let form = |kind: &[u8], body: &[u8]| {
+            let mut out = Vec::from(*b"RIFF");
+            out.extend((body.len() as u32 + 4).to_le_bytes());
+            out.extend(kind);
+            out.extend(body);
+            if body.len() % 2 == 1 {
+                out.push(0);
+            }
+            out
+        };
+        let chunk = |id: &[u8], body: &[u8]| {
+            let mut out = Vec::from(id);
+            out.extend((body.len() as u32).to_le_bytes());
+            out.extend(body);
+            if body.len() % 2 == 1 {
+                out.push(0);
+            }
+            out
+        };
+        // One-second 22.05 kHz mono pool of a constant level.
+        let pool: Vec<u8> = std::iter::repeat_n(8192_i16.to_le_bytes(), 22_050)
+            .flatten()
+            .collect();
+        // voyl: one block (pool 0, 22050 frames, 221 peaks of window 100), one lane that
+        // waits 22050 frames (1 s = 960 ticks at 120 BPM) and then plays block 1.
+        let mut voyl = vec![0, 0x0b, 1, 0, 0x81, 0xac, 0x22, 0x81, 0x5d, 0x64];
+        voyl.extend(std::iter::repeat_n(0, 221 * 4));
+        voyl.extend([0, 1, 1, 0x81, 0xac, 0x22, 1]);
+        let fmt = [1, 0, 1, 0, 0x22, 0x56, 0, 0, 0x44, 0xac, 0, 0, 2, 0, 16, 0];
+        let mut wave = chunk(b"fmt ", &fmt);
+        wave.extend(chunk(b"voyl", &voyl));
+        wave.extend(chunk(b"data", &pool));
+        let mut file = form(b"RMID", &chunk(b"data", &midi));
+        file.extend(form(b"WAVE", &wave));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lanes.ORC");
+        fs::write(&path, file).unwrap();
+
+        let (song, riff, status) = Song::open_arrangement(&path).unwrap();
+        assert!(riff);
+        assert_eq!(
+            status,
+            "Opened MIDI and placed the ORC audio clip on its track."
+        );
+        assert_eq!(song.tracks.len(), 2, "no extra lane track");
+        assert!(song.tracks[0].clips.is_empty());
+        let clips = &song.tracks[1].clips;
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].start, 960);
+        assert_eq!((clips[0].edit.first, clips[0].edit.last), (0, 22_050));
+        assert_eq!(crate::gm::instrument(&song.tracks[1]), "ORC Audio");
+        // Voyetra volume 64 is unity (100); pan 20 carries to the lane's bus.
+        assert_eq!(song.tracks[1].setting(Some(7)), 100);
+        assert_eq!(song.tracks[1].setting(Some(10)), 20);
+        // MIDI notes still come through; the clip extends the song to 2 s.
+        let timeline = song.timeline();
+        assert_eq!(timeline.instrument_tracks, [0]);
+        assert_eq!(timeline.audio_tracks, [1]);
+        assert_eq!(timeline.clips[0].micros, 1_000_000);
+        assert_eq!(timeline.duration, 2_000_000);
+        assert!(song.end_tick() > 1920);
+        // Saving keeps the MIDI and leaves the original ORC untouched.
+        let saved = dir.path().join("lanes.mid");
+        song.save(&saved).unwrap();
+        assert_eq!(Song::open(&saved).unwrap().tracks[0].notes().len(), 1);
+    }
+
+    #[test]
+    fn unreadable_voyl_keeps_the_whole_pool_on_one_track() {
+        let midi = Song::new().encode().unwrap();
+        let mut file = Vec::from(*b"RIFF");
+        file.extend((midi.len() as u32 + 12 + (midi.len() % 2) as u32).to_le_bytes());
+        file.extend(b"RMIDdata");
+        file.extend((midi.len() as u32).to_le_bytes());
+        file.extend(&midi);
+        if midi.len() % 2 == 1 {
+            file.push(0);
+        }
+        let mut wave = Vec::from(*b"WAVEfmt \x10\0\0\0");
+        wave.extend([1, 0, 1, 0, 0x22, 0x56, 0, 0, 0x44, 0xac, 0, 0, 2, 0, 16, 0]);
+        wave.extend(b"voyl\x02\0\0\0\x07\x07");
+        wave.extend(b"data\x04\0\0\0\x00\x40\x00\x40");
+        file.extend(b"RIFF");
+        file.extend((wave.len() as u32).to_le_bytes());
+        file.extend(wave);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("odd.orc");
+        fs::write(&path, file).unwrap();
+        let (song, _, status) = Song::open_arrangement(&path).unwrap();
+        assert!(status.contains("could not be read"), "{status}");
+        let pool = song.tracks.last().unwrap();
+        assert_eq!(pool.name(), "ORC audio pool");
+        assert_eq!(pool.clips[0].edit.last, 2);
+    }
 
     #[test]
     fn orc_track_patches_become_editable_gm_program_changes() {
