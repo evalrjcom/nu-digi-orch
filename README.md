@@ -1,4 +1,4 @@
-# Nu Digi Orch 0.10.0
+# Nu Digi Orch 0.10.1
 
 Nu Digi Orch is a lightweight desktop MIDI composer and audio arranger in Rust and FLTK. Compose in a chord-aware piano roll, arrange MIDI and WAV clips, audition instruments on a virtual piano, and export a stereo mix. You can also route the arrangement to an external MIDI device.
 
